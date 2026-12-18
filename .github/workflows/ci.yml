@@ -11,8 +11,8 @@ concurrency:
 
 jobs:
   test-and-build-macos:
-    name: macOS 14 (arm64) Test & App Build
-    runs-on: macos-14
+    name: macOS 15 (arm64) Test & App Build
+    runs-on: macos-15
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -27,7 +27,7 @@ jobs:
         uses: Swatinem/rust-cache@v2
 
       - name: Run workspace unit & integration tests
-        run: cargo test --workspace
+        run: cargo test --workspace -- --test-threads=4
 
       - name: Verify release build & macOS .app assembly
         run: |

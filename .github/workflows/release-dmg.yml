@@ -21,7 +21,7 @@ concurrency:
 jobs:
   build-dmg:
     name: Build & Package macOS arm64 DMG
-    runs-on: macos-14
+    runs-on: macos-15
     env:
       MACOSX_DEPLOYMENT_TARGET: "14.0"
     steps:
@@ -57,7 +57,7 @@ jobs:
         uses: Swatinem/rust-cache@v2
 
       - name: Run workspace test suite
-        run: cargo test --workspace
+        run: cargo test --workspace -- --test-threads=4
 
       - name: Import Apple Developer ID certificate (optional)
         id: signing
