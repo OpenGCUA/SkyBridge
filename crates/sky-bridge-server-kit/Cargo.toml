@@ -1,0 +1,21 @@
+[package]
+name = "sky-bridge-server-kit"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Ergonomic agent-agnostic Server Protocol Helper SDK for SkyBridge HTTP+WebRTC (AdaptiveFrameSampler, PeerError receipt merging, instant PreemptController, safe local notes, and standard SessionTracer + HTTP trajectory API)"
+
+[dependencies]
+anyhow = "1"
+async-trait = "0.1"
+axum = "0.8"
+base64 = "0.22"
+sky-bridge-protocol = { path = "../sky-bridge-protocol" }
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls"] }
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tokio = { version = "1.43", features = ["full"] }
+tokio-util = { version = "0.7", features = ["rt"] }
+tracing = "0.1"
+uuid = { version = "1", features = ["v4"] }

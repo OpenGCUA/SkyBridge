@@ -1,0 +1,1076 @@
+use crate::local_audio::LocalAudioPlayer;
+use crate::profile_vault::{
+    current_active_vault_profile, open_skydive_app, profile_key_for_mode,
+    switch_vault_and_restart_skydive,
+};
+use crate::route_watchdog::{
+    hosts_has_route_entry, RouteLeaseClient, LAUNCH_DAEMON_PLIST_PATH,
+};
+use crate::trajectories::{
+    delete_trajectory_session, list_trajectories, load_trajectory_detail,
+    resolve_trajectory_media_path, serve_file_with_range, TrajectorySummary,
+};
+use crate::upstream_router::{BridgeRoutingMode, DynamicUpstreamTarget};
+use axum::body::Bytes;
+use axum::extract::{Path as AxumPath, State};
+use axum::http::{header, HeaderMap, HeaderValue, StatusCode};
+use axum::response::{IntoResponse, Response};
+use axum::routing::{get, post};
+use axum::{Json, Router};
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
+use sky_bridge_protocol::RunningSplitProxy;
+use std::collections::HashSet;
+use std::fs;
+use std::net::SocketAddr;
+use std::path::{Path, PathBuf};
+use std::process::Stdio;
+use std::sync::atomic::Ordering;
+use std::sync::{Arc, RwLock};
+use std::time::{Duration, Instant};
+use tokio::process::{Child, Command};
+use tokio::sync::Mutex;
+use tracing::{info, warn};
+
+pub const DEFAULT_ADMIN_ADDR: &str = "127.0.0.1:8766";
+pub const DEFAULT_CUSTOM_UPSTREAM_URL: &str = "http://127.0.0.1:8765";
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct AgentServerPreset {
+    pub name: String,
+    pub url: String,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct PersistedBridgeConfig {
+    pub mode: BridgeRoutingMode,
+    pub upstream_url: String,
+    pub local_audio_enabled: bool,
+    pub presets: Vec<AgentServerPreset>,
+}
+
+impl Default for PersistedBridgeConfig {
+    fn default() -> Self {
+        Self {
+            mode: BridgeRoutingMode::Custom,
+            upstream_url: DEFAULT_CUSTOM_UPSTREAM_URL.to_owned(),
+            local_audio_enabled: true,
+            presets: vec![AgentServerPreset {
+                name: "Local Default Server (127.0.0.1:8765)".to_owned(),
+                url: "http://127.0.0.1:8765".to_owned(),
+            }],
+        }
+    }
+}
+
+impl PersistedBridgeConfig {
+    pub fn load_or_default(path: &Path) -> Self {
+        if let Ok(raw) = fs::read_to_string(path) {
+            if let Ok(mut parsed) = serde_json::from_str::<Self>(&raw) {
+                parsed.presets.retain(|p| {
+                    let u = p.url.trim();
+                    u.starts_with("http://") || u.starts_with("https://")
+                });
+                if parsed.presets.is_empty() {
+                    parsed.presets = Self::default().presets;
+                }
+                if !parsed.upstream_url.starts_with("http://")
+                    && !parsed.upstream_url.starts_with("https://")
+                {
+                    parsed.upstream_url = DEFAULT_CUSTOM_UPSTREAM_URL.to_owned();
+                }
+                return parsed;
+            }
+        }
+        Self::default()
+    }
+
+    pub fn save(&self, path: &Path) {
+        if let Some(parent) = path.parent() {
+            let _ = fs::create_dir_all(parent);
+        }
+        if let Ok(bytes) = serde_json::to_vec_pretty(self) {
+            let _ = fs::write(path, bytes);
+        }
+    }
+}
+
+pub struct ManagedAgentSpec {
+    pub binary_path: PathBuf,
+    pub env_file: Option<PathBuf>,
+    pub trace_dir: PathBuf,
+    pub log_path: PathBuf,
+}
+
+pub struct BridgeControlState {
+    pub config_path: PathBuf,
+    pub persisted: Mutex<PersistedBridgeConfig>,
+    pub target: Arc<RwLock<DynamicUpstreamTarget>>,
+    pub split_proxy: Option<Arc<RunningSplitProxy>>,
+    pub route_lease: Arc<RouteLeaseClient>,
+    pub local_audio: Arc<LocalAudioPlayer>,
+    pub app_support_dir: Option<PathBuf>,
+    pub skydive_app_override: Option<PathBuf>,
+    pub probe_client: reqwest::Client,
+    pub managed_agent_spec: Option<ManagedAgentSpec>,
+    pub managed_agent_child: Mutex<Option<Child>>,
+    pub trace_dir: PathBuf,
+    pub admin_base_url: String,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct SwitchModeRequest {
+    pub mode: BridgeRoutingMode,
+    pub upstream_url: Option<String>,
+    pub preset_name: Option<String>,
+    pub relaunch_skydive: Option<bool>,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct AudioToggleRequest {
+    pub enabled: bool,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct PresetMutationRequest {
+    pub action: String, // "add" | "remove"
+    pub name: Option<String>,
+    pub url: String,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct LocalAgentActionRequest {
+    pub action: String, // "start" | "stop" | "save_key" | "clear_key"
+    pub dashscope_api_key: Option<String>,
+}
+
+pub fn build_admin_router(state: Arc<BridgeControlState>) -> Router {
+    Router::new()
+        .route("/admin/v1/status", get(handle_status))
+        .route("/admin/v1/switch", post(handle_switch))
+        .route("/admin/v1/audio", post(handle_audio_toggle))
+        .route("/admin/v1/presets", post(handle_presets))
+        .route("/admin/v1/local-agent", post(handle_local_agent))
+        .route("/admin/v1/open-client", post(handle_open_skydive))
+        .route("/admin/v1/trajectories", get(handle_list_trajectories))
+        .route(
+            "/admin/v1/trajectories/{folder}",
+            get(handle_get_trajectory).delete(handle_delete_trajectory),
+        )
+        .route(
+            "/admin/v1/trajectories/{folder}/files/{filename}",
+            get(handle_get_trajectory_file),
+        )
+        .route("/bridge-sidecar/v1/tts-pcm24k", post(handle_sidecar_tts_pcm))
+        .route("/bridge-sidecar/v1/tts-flush", post(handle_sidecar_tts_flush))
+        .with_state(state)
+}
+
+async fn probe_upstream_health(client: &reqwest::Client, url: &str) -> (bool, Option<f64>, Option<String>) {
+    let trimmed = url.trim();
+    if trimmed.is_empty() {
+        return (false, None, Some("empty upstream URL".to_owned()));
+    }
+    let t0 = Instant::now();
+    let base = trimmed
+        .trim_end_matches('/')
+        .trim_end_matches("/realtime/sd")
+        .trim_end_matches("/v1/connect");
+    let health_url = format!("{base}/healthz");
+    match client.get(&health_url).timeout(Duration::from_millis(1_200)).send().await {
+        Ok(resp) if resp.status().is_success() => {
+            (true, Some(round2(t0.elapsed().as_secs_f64() * 1000.0)), None)
+        }
+        Ok(resp) => (
+            false,
+            Some(round2(t0.elapsed().as_secs_f64() * 1000.0)),
+            Some(format!("HTTP {}", resp.status().as_u16())),
+        ),
+        Err(e) => (false, None, Some(e.to_string())),
+    }
+}
+
+fn is_local_cert_trusted() -> bool {
+    let Some(home) = std::env::var_os("HOME") else {
+        return false;
+    };
+    let leaf = PathBuf::from(home).join(".local/share/sky-bridge-certs/chatgpt.com.pem");
+    if !leaf.is_file() {
+        return false;
+    }
+    std::process::Command::new("/usr/bin/security")
+        .args(["verify-cert", "-c"])
+        .arg(&leaf)
+        .args(["-p", "ssl"])
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .is_ok_and(|s| s.success())
+}
+
+fn is_boot_route_daemon_installed() -> bool {
+    Path::new(LAUNCH_DAEMON_PLIST_PATH).is_file()
+}
+
+fn is_system_hosts_route_installed() -> bool {
+    fs::read_to_string("/etc/hosts")
+        .map(|s| hosts_has_route_entry(&s))
+        .unwrap_or(false)
+}
+
+async fn is_managed_child_running(lock: &Mutex<Option<Child>>) -> bool {
+    let mut guard = lock.lock().await;
+    if let Some(child) = guard.as_mut() {
+        match child.try_wait() {
+            Ok(Some(_)) | Err(_) => {
+                *guard = None;
+                false
+            }
+            Ok(None) => true,
+        }
+    } else {
+        false
+    }
+}
+
+async fn handle_status(State(state): State<Arc<BridgeControlState>>) -> impl IntoResponse {
+    let (mode, upstream_url) = {
+        let g = state.target.read().unwrap();
+        (g.mode, g.upstream_url.clone())
+    };
+    let presets = state.persisted.lock().await.presets.clone();
+    let (healthy, rtt_ms, err_msg) = if mode == BridgeRoutingMode::Custom {
+        probe_upstream_health(&state.probe_client, &upstream_url).await
+    } else {
+        (true, None, None)
+    };
+
+    let vault_profile = state
+        .app_support_dir
+        .as_deref()
+        .map(current_active_vault_profile)
+        .unwrap_or_else(|| "disabled".to_owned());
+
+    let (intercepted, passthrough) = state
+        .split_proxy
+        .as_ref()
+        .map(|p| {
+            (
+                p.stats.intercepted_connections.load(Ordering::Relaxed),
+                p.stats.passthrough_connections.load(Ordering::Relaxed),
+            )
+        })
+        .unwrap_or((0, 0));
+
+    let scheme = if upstream_url.starts_with("https://") {
+        "https"
+    } else {
+        "http"
+    };
+
+    let managed_running = is_managed_child_running(&state.managed_agent_child).await;
+    let managed_key = state
+        .managed_agent_spec
+        .as_ref()
+        .and_then(read_dashscope_key_from_spec);
+    let managed_key_configured = managed_key.is_some();
+    let managed_key_hint = managed_key.as_deref().map(mask_api_key);
+    let managed_log_path = state
+        .managed_agent_spec
+        .as_ref()
+        .map(|s| s.log_path.display().to_string());
+    let trace_dir = state.trace_dir.display().to_string();
+    let trajectory_count = list_trajectories(&state.trace_dir).len();
+    let compatibility = state.route_lease.watchdog_compatibility().await;
+    let route_watchdog_ready = compatibility == Some(true);
+    // A hosts entry alone can survive a failed PF load or a watchdog restart.
+    let system_route_installed =
+        route_watchdog_ready && state.route_lease.is_lease_held() && is_system_hosts_route_installed();
+    let route_error = if mode == BridgeRoutingMode::Custom && !system_route_installed {
+        state.route_lease.last_error()
+    } else {
+        None
+    };
+
+    (
+        StatusCode::OK,
+        Json(json!({
+            "ok": true,
+            "mode": mode,
+            "upstream_url": upstream_url,
+            "upstream_scheme": scheme,
+            "upstream_healthy": healthy,
+            "upstream_rtt_ms": rtt_ms,
+            "upstream_error": err_msg,
+            "presets": presets,
+            "active_vault_profile": vault_profile,
+            "system_route_installed": system_route_installed,
+            "route_error": route_error,
+            "route_watchdog_ready": route_watchdog_ready,
+            "watchdog_update_required": compatibility == Some(false),
+            "cert_trusted": is_local_cert_trusted(),
+            "boot_route_daemon_installed": is_boot_route_daemon_installed(),
+            "local_audio_enabled": state.local_audio.is_enabled(),
+            "audio_device_name": state.local_audio.device_name(),
+            "intercepted_connections": intercepted,
+            "passthrough_connections": passthrough,
+            "managed_local_agent_available": state.managed_agent_spec.is_some(),
+            "managed_local_agent_running": managed_running,
+            "managed_local_agent_key_configured": managed_key_configured,
+            "managed_local_agent_key_hint": managed_key_hint,
+            "managed_local_agent_log_path": managed_log_path,
+            "trace_dir": trace_dir,
+            "trajectory_count": trajectory_count,
+        })),
+    )
+}
+
+async fn handle_switch(
+    State(state): State<Arc<BridgeControlState>>,
+    Json(req): Json<SwitchModeRequest>,
+) -> Response {
+    let mut cfg = state.persisted.lock().await;
+    if let Some(raw_url) = req.upstream_url.as_deref() {
+        let clean = normalize_upstream_url(raw_url);
+        if clean.is_empty() {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(json!({ "ok": false, "error": "upstream_url must start with http:// or https://" })),
+            )
+                .into_response();
+        }
+        cfg.upstream_url = clean.clone();
+        if !cfg.presets.iter().any(|p| p.url == clean) {
+            let label = req
+                .preset_name
+                .clone()
+                .filter(|s| !s.trim().is_empty())
+                .unwrap_or_else(|| clean.clone());
+            cfg.presets.push(AgentServerPreset {
+                name: label,
+                url: clean,
+            });
+        }
+    }
+    cfg.mode = req.mode;
+    let effective_url = cfg.upstream_url.clone();
+    cfg.save(&state.config_path);
+    drop(cfg);
+
+    // 1. Hot-flip dynamic upstream target and L4 split-proxy interception flag (`0 sudo`!)
+    {
+        let mut g = state.target.write().unwrap();
+        g.mode = req.mode;
+        g.upstream_url = effective_url.clone();
+    }
+    if let Some(proxy) = state.split_proxy.as_ref() {
+        proxy.set_intercept_enabled(req.mode == BridgeRoutingMode::Custom);
+    }
+    state.local_audio.flush();
+
+    // 1b. Synchronize on-demand `/etc/hosts` + `pf` route with the root Route Watchdog daemon
+    //     (active ONLY in Custom mode while sky-bridge holds an open Unix socket lease;
+    //      immediately removed on Official mode, exit, or crash — zero `sudo` prompts!).
+    let route_synced = state
+        .route_lease
+        .set_active(req.mode == BridgeRoutingMode::Custom)
+        .await;
+    if req.mode == BridgeRoutingMode::Custom && !route_synced {
+        debug_or_warn_route_not_synced(&state.route_lease).await;
+    }
+
+    // 2. Atomically switch `Tasks` SQLite profile vault (`Tasks.vault/official` <-> `Tasks.vault/custom_<hash>`)
+    //    and gracefully restart `Skydive.app` if requested!
+    let profile_key = profile_key_for_mode(req.mode == BridgeRoutingMode::Official, &effective_url);
+    let mut vault_warning: Option<String> = None;
+    if let Some(support_dir) = state.app_support_dir.as_deref() {
+        let relaunch = req.relaunch_skydive.unwrap_or(true);
+        if let Err(err) = switch_vault_and_restart_skydive(
+            support_dir,
+            &profile_key,
+            state.skydive_app_override.as_deref(),
+            relaunch,
+        )
+        .await
+        {
+            warn!(%err, "vault switch warning");
+            vault_warning = Some(err.to_string());
+        }
+    }
+
+    info!(
+        mode = req.mode.as_str(),
+        upstream_url = %effective_url,
+        vault_profile = %profile_key,
+        "switched Skydive Bridge routing mode"
+    );
+
+    (
+        StatusCode::OK,
+        Json(json!({
+            "ok": true,
+            "mode": req.mode,
+            "upstream_url": effective_url,
+            "active_vault_profile": profile_key,
+            "warning": vault_warning,
+        })),
+    )
+        .into_response()
+}
+
+async fn debug_or_warn_route_not_synced(route_lease: &RouteLeaseClient) {
+    if route_lease.probe_watchdog_ready().await {
+        warn!("Route Watchdog is reachable but failed to confirm Custom route activation within 1.5s");
+    } else {
+        info!("Route Watchdog daemon not installed yet; custom route will auto-activate after bootstrap");
+    }
+}
+
+async fn handle_audio_toggle(
+    State(state): State<Arc<BridgeControlState>>,
+    Json(req): Json<AudioToggleRequest>,
+) -> impl IntoResponse {
+    state.local_audio.set_enabled(req.enabled);
+    let mut cfg = state.persisted.lock().await;
+    cfg.local_audio_enabled = req.enabled;
+    cfg.save(&state.config_path);
+    (
+        StatusCode::OK,
+        Json(json!({
+            "ok": true,
+            "local_audio_enabled": state.local_audio.is_enabled(),
+        })),
+    )
+}
+
+async fn handle_presets(
+    State(state): State<Arc<BridgeControlState>>,
+    Json(req): Json<PresetMutationRequest>,
+) -> impl IntoResponse {
+    let mut cfg = state.persisted.lock().await;
+    let clean_url = normalize_upstream_url(&req.url);
+    match req.action.as_str() {
+        "remove" => {
+            cfg.presets.retain(|p| p.url != req.url.trim() && p.url != clean_url);
+        }
+        _ => {
+            if !clean_url.is_empty() && !cfg.presets.iter().any(|p| p.url == clean_url) {
+                let name = req
+                    .name
+                    .filter(|s| !s.trim().is_empty())
+                    .unwrap_or_else(|| clean_url.clone());
+                cfg.presets.push(AgentServerPreset {
+                    name,
+                    url: clean_url,
+                });
+            }
+        }
+    }
+    cfg.save(&state.config_path);
+    (
+        StatusCode::OK,
+        Json(json!({
+            "ok": true,
+            "presets": cfg.presets,
+        })),
+    )
+}
+
+async fn handle_local_agent(
+    State(state): State<Arc<BridgeControlState>>,
+    Json(req): Json<LocalAgentActionRequest>,
+) -> Response {
+    let Some(spec) = state.managed_agent_spec.as_ref() else {
+        return (
+            StatusCode::NOT_FOUND,
+            Json(json!({ "ok": false, "error": "managed local agent binary not configured" })),
+        )
+            .into_response();
+    };
+
+    let mut guard = state.managed_agent_child.lock().await;
+
+    if req.action == "save_key" {
+        let Some(raw_key) = req.dashscope_api_key.as_deref().map(str::trim).filter(|s| !s.is_empty()) else {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(json!({ "ok": false, "error": "DASHSCOPE_API_KEY cannot be empty" })),
+            )
+                .into_response();
+        };
+        let Some(env_path) = spec.env_file.as_ref() else {
+            return (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(json!({ "ok": false, "error": "local env file path is not configured" })),
+            )
+                .into_response();
+        };
+        if let Err(e) = write_dashscope_key_file(env_path, raw_key) {
+            return (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(json!({ "ok": false, "error": format!("failed writing API key: {e}") })),
+            )
+                .into_response();
+        }
+        let running = guard
+            .as_mut()
+            .map(|c| matches!(c.try_wait(), Ok(None)))
+            .unwrap_or(false);
+        return (
+            StatusCode::OK,
+            Json(json!({
+                "ok": true,
+                "managed_local_agent_running": running,
+                "managed_local_agent_key_configured": true,
+                "managed_local_agent_key_hint": mask_api_key(raw_key),
+            })),
+        )
+            .into_response();
+    }
+
+    if req.action == "clear_key" {
+        if let Some(mut child) = guard.take() {
+            let _ = child.kill().await;
+            let _ = child.wait().await;
+        }
+        if let Some(env_path) = spec.env_file.as_ref() {
+            let _ = fs::remove_file(env_path);
+        }
+        let still_configured = read_dashscope_key_from_spec(spec);
+        return (
+            StatusCode::OK,
+            Json(json!({
+                "ok": true,
+                "managed_local_agent_running": false,
+                "managed_local_agent_key_configured": still_configured.is_some(),
+                "managed_local_agent_key_hint": still_configured.as_deref().map(mask_api_key),
+            })),
+        )
+            .into_response();
+    }
+
+    if req.action == "stop" {
+        if let Some(mut child) = guard.take() {
+            let _ = child.kill().await;
+            let _ = child.wait().await;
+        }
+        return (
+            StatusCode::OK,
+            Json(json!({ "ok": true, "managed_local_agent_running": false })),
+        )
+            .into_response();
+    }
+
+    // Optional inline key update before starting
+    if let Some(raw_key) = req.dashscope_api_key.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        if let Some(env_path) = spec.env_file.as_ref() {
+            if let Err(e) = write_dashscope_key_file(env_path, raw_key) {
+                return (
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    Json(json!({ "ok": false, "error": format!("failed writing API key: {e}") })),
+                )
+                    .into_response();
+            }
+        }
+    }
+
+    let Some(resolved_key) = read_dashscope_key_from_spec(spec) else {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({
+                "ok": false,
+                "managed_local_agent_running": false,
+                "managed_local_agent_key_configured": false,
+                "error": "Please configure DASHSCOPE_API_KEY before starting the built-in Demo Server",
+            })),
+        )
+            .into_response();
+    };
+
+    // Check if already running (if a new key was provided, restart cleanly)
+    let restarting_for_new_key = req
+        .dashscope_api_key
+        .as_deref()
+        .map(|s| !s.trim().is_empty())
+        .unwrap_or(false);
+    if let Some(child) = guard.as_mut() {
+        if matches!(child.try_wait(), Ok(None)) {
+            if restarting_for_new_key {
+                if let Some(mut old) = guard.take() {
+                    let _ = old.kill().await;
+                    let _ = old.wait().await;
+                }
+            } else {
+                return (
+                    StatusCode::OK,
+                    Json(json!({
+                        "ok": true,
+                        "managed_local_agent_running": true,
+                        "managed_local_agent_key_configured": true,
+                        "managed_local_agent_key_hint": mask_api_key(&resolved_key),
+                    })),
+                )
+                    .into_response();
+            }
+        } else {
+            *guard = None;
+        }
+    }
+
+    if let Some(parent) = spec.log_path.parent() {
+        let _ = fs::create_dir_all(parent);
+    }
+    let log_file = match fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(&spec.log_path)
+    {
+        Ok(f) => f,
+        Err(e) => {
+            return (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(json!({ "ok": false, "error": format!("failed opening agent log: {e}") })),
+            )
+                .into_response();
+        }
+    };
+    let stderr_file = match log_file.try_clone() {
+        Ok(f) => f,
+        Err(e) => {
+            return (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(json!({ "ok": false, "error": format!("failed cloning agent log fd: {e}") })),
+            )
+                .into_response();
+        }
+    };
+
+    let mut cmd = Command::new(&spec.binary_path);
+    cmd.kill_on_drop(true)
+        .args([
+            "--host",
+            "127.0.0.1",
+            "--port",
+            "8765",
+            "--bridge-sidecar-url",
+            &state.admin_base_url,
+            "--trace-dir",
+        ])
+        .arg(&spec.trace_dir)
+        .stdout(Stdio::from(log_file))
+        .stderr(Stdio::from(stderr_file));
+
+    if let Some(env_file) = spec.env_file.as_ref().filter(|p| p.is_file()) {
+        cmd.arg("--env-file").arg(env_file);
+    }
+
+    match cmd.spawn() {
+        Ok(mut child) => {
+            // Brief startup probe so immediate exit (e.g. port 8765 occupied) reports an actionable error
+            tokio::time::sleep(Duration::from_millis(250)).await;
+            if let Ok(Some(exit_status)) = child.try_wait() {
+                let tail = read_last_log_line(&spec.log_path).unwrap_or_default();
+                let detail = if tail.is_empty() {
+                    format!("Built-in Demo Server exited immediately ({exit_status})")
+                } else {
+                    format!("Built-in Demo Server failed to start ({exit_status}): {tail}")
+                };
+                return (
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    Json(json!({
+                        "ok": false,
+                        "managed_local_agent_running": false,
+                        "error": detail,
+                    })),
+                )
+                    .into_response();
+            }
+            info!(
+                bin = %spec.binary_path.display(),
+                "spawned managed local omni-deepseek-cascade agent on 127.0.0.1:8765"
+            );
+            *guard = Some(child);
+            (
+                StatusCode::OK,
+                Json(json!({
+                    "ok": true,
+                    "managed_local_agent_running": true,
+                    "managed_local_agent_key_configured": true,
+                    "managed_local_agent_key_hint": mask_api_key(&resolved_key),
+                })),
+            )
+                .into_response()
+        }
+        Err(err) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({ "ok": false, "error": format!("failed spawning {}: {err}", spec.binary_path.display()) })),
+        )
+            .into_response(),
+    }
+}
+
+fn remote_http_trace_base(state: &BridgeControlState) -> Option<String> {
+    let (mode, url) = {
+        let g = state.target.read().unwrap();
+        (g.mode, g.upstream_url.clone())
+    };
+    if mode != BridgeRoutingMode::Custom {
+        return None;
+    }
+    let trimmed = url.trim().trim_end_matches('/');
+    if !trimmed.starts_with("http://") && !trimmed.starts_with("https://") {
+        return None;
+    }
+    let base = trimmed
+        .strip_suffix("/realtime/sd")
+        .or_else(|| trimmed.strip_suffix("/v1/connect"))
+        .unwrap_or(trimmed)
+        .trim_end_matches('/');
+    Some(format!("{base}/skybridge/v1/trajectories"))
+}
+
+async fn handle_open_skydive(State(state): State<Arc<BridgeControlState>>) -> Response {
+    match open_skydive_app(state.skydive_app_override.as_deref()) {
+        Ok(bundle) => (
+            StatusCode::OK,
+            Json(json!({
+                "ok": true,
+                "app_path": bundle.display().to_string(),
+            })),
+        )
+            .into_response(),
+        Err(err) => (
+            StatusCode::NOT_FOUND,
+            Json(json!({ "ok": false, "error": err.to_string() })),
+        )
+            .into_response(),
+    }
+}
+
+async fn handle_list_trajectories(
+    State(state): State<Arc<BridgeControlState>>,
+) -> impl IntoResponse {
+    let local_sessions = list_trajectories(&state.trace_dir);
+    let mut seen: HashSet<String> = HashSet::new();
+    let mut merged: Vec<TrajectorySummary> = Vec::new();
+    let mut remote_trace_available = false;
+
+    if let Some(remote_base) = remote_http_trace_base(&state) {
+        if let Ok(resp) = state
+            .probe_client
+            .get(&remote_base)
+            .timeout(Duration::from_millis(1_800))
+            .send()
+            .await
+        {
+            if resp.status().is_success() {
+                if let Ok(body) = resp.json::<Value>().await {
+                    if let Some(arr) = body.get("sessions").and_then(Value::as_array) {
+                        remote_trace_available = true;
+                        for item in arr {
+                            if let Ok(mut summary) =
+                                serde_json::from_value::<TrajectorySummary>(item.clone())
+                            {
+                                let exists_locally = state
+                                    .trace_dir
+                                    .join(&summary.folder_name)
+                                    .join("session_meta.json")
+                                    .is_file();
+                                if !exists_locally {
+                                    summary.source = "remote_agent".to_owned();
+                                }
+                                if seen.insert(summary.folder_name.clone()) {
+                                    merged.push(summary);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    for mut local in local_sessions {
+        if seen.insert(local.folder_name.clone()) {
+            if local.source.is_empty() {
+                local.source = "local_cache".to_owned();
+            }
+            merged.push(local);
+        }
+    }
+
+    merged.sort_by(|a, b| {
+        b.started_unix_ms
+            .cmp(&a.started_unix_ms)
+            .then_with(|| b.folder_name.cmp(&a.folder_name))
+    });
+
+    (
+        StatusCode::OK,
+        Json(json!({
+            "ok": true,
+            "trace_dir": state.trace_dir.display().to_string(),
+            "remote_trace_available": remote_trace_available,
+            "sessions": merged,
+        })),
+    )
+}
+
+async fn handle_get_trajectory(
+    State(state): State<Arc<BridgeControlState>>,
+    AxumPath(folder): AxumPath<String>,
+) -> Response {
+    if let Ok(detail) = load_trajectory_detail(&state.trace_dir, &folder) {
+        return (
+            StatusCode::OK,
+            Json(json!({
+                "ok": true,
+                "detail": detail,
+            })),
+        )
+            .into_response();
+    }
+
+    if let Some(remote_base) = remote_http_trace_base(&state) {
+        let url = format!("{remote_base}/{folder}");
+        if let Ok(resp) = state
+            .probe_client
+            .get(&url)
+            .timeout(Duration::from_secs(5))
+            .send()
+            .await
+        {
+            if resp.status().is_success() {
+                if let Ok(mut body) = resp.json::<Value>().await {
+                    if let Some(summary) = body.pointer_mut("/detail/summary") {
+                        if let Some(obj) = summary.as_object_mut() {
+                            obj.insert("source".to_owned(), Value::String("remote_agent".to_owned()));
+                        }
+                    }
+                    return (StatusCode::OK, Json(body)).into_response();
+                }
+            }
+        }
+    }
+
+    (
+        StatusCode::NOT_FOUND,
+        Json(json!({ "ok": false, "error": format!("trajectory session not found: {folder}") })),
+    )
+        .into_response()
+}
+
+async fn handle_get_trajectory_file(
+    State(state): State<Arc<BridgeControlState>>,
+    AxumPath((folder, filename)): AxumPath<(String, String)>,
+    headers: HeaderMap,
+) -> Response {
+    if let Ok(local_path) = resolve_trajectory_media_path(&state.trace_dir, &folder, &filename) {
+        return serve_file_with_range(&local_path, &headers);
+    }
+
+    if let Some(remote_base) = remote_http_trace_base(&state) {
+        let url = format!("{remote_base}/{folder}/files/{filename}");
+        let mut req = state.probe_client.get(&url).timeout(Duration::from_secs(30));
+        if let Some(range) = headers.get(header::RANGE).and_then(|v| v.to_str().ok()) {
+            req = req.header(header::RANGE, range);
+        }
+        if let Ok(resp) = req.send().await {
+            let status = StatusCode::from_u16(resp.status().as_u16())
+                .unwrap_or(StatusCode::BAD_GATEWAY);
+            let content_type = resp
+                .headers()
+                .get(header::CONTENT_TYPE)
+                .and_then(|v| v.to_str().ok())
+                .unwrap_or("application/octet-stream")
+                .to_owned();
+            let content_range = resp
+                .headers()
+                .get(header::CONTENT_RANGE)
+                .and_then(|v| v.to_str().ok())
+                .map(ToOwned::to_owned);
+            let accept_ranges = resp
+                .headers()
+                .get(header::ACCEPT_RANGES)
+                .and_then(|v| v.to_str().ok())
+                .map(ToOwned::to_owned);
+            if let Ok(bytes) = resp.bytes().await {
+                let mut out = (status, bytes).into_response();
+                if let Ok(hv) = HeaderValue::from_str(&content_type) {
+                    out.headers_mut().insert(header::CONTENT_TYPE, hv);
+                }
+                if let Some(cr) = content_range.and_then(|s| HeaderValue::from_str(&s).ok()) {
+                    out.headers_mut().insert(header::CONTENT_RANGE, cr);
+                }
+                if let Some(ar) = accept_ranges.and_then(|s| HeaderValue::from_str(&s).ok()) {
+                    out.headers_mut().insert(header::ACCEPT_RANGES, ar);
+                }
+                return out;
+            }
+        }
+    }
+
+    (
+        StatusCode::NOT_FOUND,
+        Json(json!({ "ok": false, "error": format!("trajectory file not found: {folder}/{filename}") })),
+    )
+        .into_response()
+}
+
+async fn handle_delete_trajectory(
+    State(state): State<Arc<BridgeControlState>>,
+    AxumPath(folder): AxumPath<String>,
+) -> Response {
+    let local_ok = delete_trajectory_session(&state.trace_dir, &folder).is_ok();
+    let mut remote_ok = false;
+
+    if let Some(remote_base) = remote_http_trace_base(&state) {
+        let url = format!("{remote_base}/{folder}");
+        if let Ok(resp) = state
+            .probe_client
+            .delete(&url)
+            .timeout(Duration::from_secs(3))
+            .send()
+            .await
+        {
+            remote_ok = resp.status().is_success();
+        }
+    }
+
+    if local_ok || remote_ok {
+        (StatusCode::OK, Json(json!({ "ok": true }))).into_response()
+    } else {
+        (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "ok": false, "error": format!("failed deleting trajectory session: {folder}") })),
+        )
+            .into_response()
+    }
+}
+
+async fn handle_sidecar_tts_pcm(
+    State(state): State<Arc<BridgeControlState>>,
+    body: Bytes,
+) -> impl IntoResponse {
+    if !body.is_empty() {
+        let samples: Vec<i16> = body
+            .chunks_exact(2)
+            .map(|p| i16::from_le_bytes([p[0], p[1]]))
+            .collect();
+        state.local_audio.push_pcm24k_mono(&samples);
+    }
+    StatusCode::NO_CONTENT
+}
+
+async fn handle_sidecar_tts_flush(
+    State(state): State<Arc<BridgeControlState>>,
+) -> impl IntoResponse {
+    state.local_audio.flush();
+    StatusCode::NO_CONTENT
+}
+
+pub fn normalize_upstream_url(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    if trimmed.starts_with("http://") || trimmed.starts_with("https://") {
+        trimmed.trim_end_matches('/').to_owned()
+    } else if trimmed.contains("://") {
+        String::new()
+    } else {
+        // Default bare `host:port` to `http://host:port`
+        format!("http://{}", trimmed.trim_end_matches('/'))
+    }
+}
+
+pub fn default_bridge_config_path() -> PathBuf {
+    if let Some(home) = std::env::var_os("HOME") {
+        PathBuf::from(home).join(".config/sky-bridge/config.json")
+    } else {
+        PathBuf::from("sky-bridge-config.json")
+    }
+}
+
+fn round2(v: f64) -> f64 {
+    (v * 100.0).round() / 100.0
+}
+
+fn read_dashscope_key_from_spec(spec: &ManagedAgentSpec) -> Option<String> {
+    if let Some(env_path) = spec.env_file.as_ref() {
+        if let Ok(content) = fs::read_to_string(env_path) {
+            for raw_line in content.lines() {
+                let line = raw_line.trim();
+                if line.is_empty() || line.starts_with('#') {
+                    continue;
+                }
+                let line = line.strip_prefix("export ").map(str::trim).unwrap_or(line);
+                if let Some((k, v)) = line.split_once('=') {
+                    if k.trim() == "DASHSCOPE_API_KEY" {
+                        let cleaned = v
+                            .trim()
+                            .trim_matches('"')
+                            .trim_matches('\'')
+                            .trim()
+                            .to_owned();
+                        if !cleaned.is_empty() {
+                            return Some(cleaned);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    std::env::var("DASHSCOPE_API_KEY")
+        .ok()
+        .map(|s| s.trim().to_owned())
+        .filter(|s| !s.is_empty())
+}
+
+fn write_dashscope_key_file(path: &Path, key: &str) -> std::io::Result<()> {
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    let sanitized = key.trim().replace(['\r', '\n'], "");
+    let payload = format!("DASHSCOPE_API_KEY={sanitized}\n");
+    fs::write(path, payload)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = fs::set_permissions(path, fs::Permissions::from_mode(0o600));
+    }
+    Ok(())
+}
+
+fn mask_api_key(key: &str) -> String {
+    let chars: Vec<char> = key.trim().chars().collect();
+    if chars.len() <= 8 {
+        return "••••".to_owned();
+    }
+    let prefix: String = chars.iter().take(4).collect();
+    let suffix: String = chars.iter().rev().take(4).collect::<Vec<_>>().into_iter().rev().collect();
+    format!("{prefix}••••{suffix}")
+}
+
+fn read_last_log_line(path: &Path) -> Option<String> {
+    let content = fs::read_to_string(path).ok()?;
+    content
+        .lines()
+        .rev()
+        .map(str::trim)
+        .find(|line| !line.is_empty())
+        .map(|s| s.chars().take(160).collect())
+}
+
+pub async fn spawn_admin_server(
+    bind_addr: SocketAddr,
+    state: Arc<BridgeControlState>,
+) -> anyhow::Result<SocketAddr> {
+    let listener = tokio::net::TcpListener::bind(bind_addr).await?;
+    let local_addr = listener.local_addr()?;
+    let router = build_admin_router(state);
+    tokio::spawn(async move {
+        let _ = axum::serve(listener, router).await;
+    });
+    Ok(local_addr)
+}

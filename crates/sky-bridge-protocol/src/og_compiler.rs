@@ -1,0 +1,1678 @@
+use std::time::Duration;
+
+use anyhow::{anyhow, bail, Result};
+use tokio::sync::oneshot;
+use uuid::Uuid;
+
+use crate::events::{
+    CommandBatchOutcome, CommandPayload, CommandResultItem, CommandUpdate, CoordinateAxis,
+    DrawStyle, Point,
+};
+use crate::SessionHandle;
+
+/// Result of compiling a single `"og"` DSL line.
+#[derive(Debug, Clone, PartialEq)]
+pub enum OgCompiledLine {
+    /// One or more wire `CommandPayload`s (e.g. `double_click` expands to two `Click`s; `note` expands to `bg on + text1`).
+    Commands(Vec<CommandPayload>),
+    /// Model signaled that the user goal is complete (`finish` / `done`).
+    FinishSignal,
+}
+
+/// Summary returned by `OgTurnStreamer::finish()`.
+#[derive(Debug, Clone, Default)]
+pub struct OgTurnSummary {
+    pub emitted_commands: usize,
+    pub terminal_batches: usize,
+    pub results: Vec<CommandResultItem>,
+    pub held_modifiers: Vec<String>,
+    pub model_signaled_finish: bool,
+    pub had_stale_context: bool,
+    pub was_interrupted: bool,
+}
+
+/// Incremental `"og"` SSE chunk -> `computer.commands` (`begin` / `delta` / `ready` / `cancelled`) streamer.
+///
+/// Key streaming behaviors:
+/// - **3-Phase `LiveTyping`**: As soon as an in-progress line starts with `text `,
+///   emits `op: "begin", command_type: "computer.text"` on its own `batch_seq`, streams every incoming UTF-8 slice
+///   via `op: "delta", field: "text", append: ...`, and emits `op: "ready"` upon `\n` (or stream EOF).
+/// - **Line-by-Line Pipelined Execution**: Every completed `"og"` line (`move467,162\n`, `click left\n`, `text1 480,120:...\n`, etc.)
+///   is dispatched over DataChannel `id=0` immediately on `\n` while the model continues generating subsequent lines!
+pub struct OgTurnStreamer {
+    handle: SessionHandle,
+    capture_ntp_ms: i64,
+    line_buf: String,
+    active_typing_id: Option<String>,
+    active_typing_sent_bytes: usize,
+    emitted_commands: usize,
+    model_signaled_finish: bool,
+    pending_outcomes: Vec<oneshot::Receiver<CommandBatchOutcome>>,
+    next_local_idx: u64,
+    turn_prefix: String,
+}
+
+impl OgTurnStreamer {
+    pub fn new(handle: SessionHandle, capture_ntp_ms: i64) -> Self {
+        let short = &Uuid::new_v4().simple().to_string()[..8];
+        Self {
+            handle,
+            capture_ntp_ms,
+            line_buf: String::new(),
+            active_typing_id: None,
+            active_typing_sent_bytes: 0,
+            emitted_commands: 0,
+            model_signaled_finish: false,
+            pending_outcomes: Vec::new(),
+            next_local_idx: 1,
+            turn_prefix: format!("cmd_{short}"),
+        }
+    }
+
+    pub fn capture_ntp_ms(&self) -> i64 {
+        self.capture_ntp_ms
+    }
+
+    fn alloc_command_id(&mut self) -> String {
+        let id = format!("{}_{}", self.turn_prefix, self.next_local_idx);
+        self.next_local_idx += 1;
+        id
+    }
+
+    /// Feed an incremental SSE `delta.content` string chunk and immediately stream any `begin`/`delta`/`ready` updates.
+    pub async fn push_delta(&mut self, chunk: &str) -> Result<usize> {
+        if chunk.is_empty() {
+            return Ok(0);
+        }
+        let mut updates_sent = 0usize;
+        self.line_buf.push_str(chunk);
+
+        while let Some(nl_pos) = self.line_buf.find('\n') {
+            let mut line = self.line_buf[..nl_pos].to_string();
+            self.line_buf.drain(..=nl_pos);
+            if line.ends_with('\r') {
+                line.pop();
+            }
+            updates_sent += self.flush_complete_line(&line).await?;
+        }
+
+        updates_sent += self.pump_live_typing_partial().await?;
+        Ok(updates_sent)
+    }
+
+    async fn pump_live_typing_partial(&mut self) -> Result<usize> {
+        let trimmed_start = self.line_buf.trim_start_matches([' ', '\t']);
+        let Some(rest_ref) = strip_live_text_prefix(trimmed_start) else {
+            return Ok(0);
+        };
+        if rest_ref.starts_with('"') || rest_ref.is_empty() {
+            return Ok(0);
+        }
+        let rest = rest_ref.to_string();
+
+        let mut count = 0usize;
+        let cmd_id = if let Some(existing) = &self.active_typing_id {
+            existing.clone()
+        } else {
+            let new_id = self.alloc_command_id();
+            self.active_typing_id = Some(new_id.clone());
+            self.active_typing_sent_bytes = 0;
+            self.handle
+                .send_command_updates_nowait(vec![CommandUpdate::Begin {
+                    command_id: new_id.clone(),
+                    command_type: "computer.text".to_string(),
+                    input_video_capture_ntp_ms: Some(self.capture_ntp_ms),
+                    preview: None,
+                }])
+                .await?;
+            count += 1;
+            new_id
+        };
+
+        if rest.len() > self.active_typing_sent_bytes {
+            let delta_slice = rest[self.active_typing_sent_bytes..].to_string();
+            self.active_typing_sent_bytes = rest.len();
+            self.handle
+                .send_command_updates_nowait(vec![CommandUpdate::Delta {
+                    command_id: cmd_id,
+                    field: "text".to_string(),
+                    append: Some(delta_slice),
+                    points: None,
+                    input_video_capture_ntp_ms: Some(self.capture_ntp_ms),
+                }])
+                .await?;
+            count += 1;
+        }
+
+        Ok(count)
+    }
+
+    async fn flush_complete_line(&mut self, raw_line: &str) -> Result<usize> {
+        if let Some(cmd_id) = self.active_typing_id.take() {
+            let trimmed_start = raw_line.trim_start_matches([' ', '\t']);
+            let full_text = strip_live_text_prefix(trimmed_start)
+                .map(unescape_text_arg)
+                .unwrap_or_default();
+
+            let mut sent = 0usize;
+            if full_text.len() > self.active_typing_sent_bytes
+                && full_text.is_char_boundary(self.active_typing_sent_bytes)
+            {
+                let rem = full_text[self.active_typing_sent_bytes..].to_string();
+                if !rem.is_empty() {
+                    self.handle
+                        .send_command_updates_nowait(vec![CommandUpdate::Delta {
+                            command_id: cmd_id.clone(),
+                            field: "text".to_string(),
+                            append: Some(rem),
+                            points: None,
+                            input_video_capture_ntp_ms: Some(self.capture_ntp_ms),
+                        }])
+                        .await?;
+                    sent += 1;
+                }
+            }
+            self.active_typing_sent_bytes = 0;
+
+            if let Some(rx) = self
+                .handle
+                .send_command_updates(vec![CommandUpdate::Ready {
+                    command_id: cmd_id,
+                    input_video_capture_ntp_ms: Some(self.capture_ntp_ms),
+                    command: CommandPayload::Text { text: full_text },
+                }])
+                .await?
+            {
+                self.pending_outcomes.push(rx);
+            }
+            self.emitted_commands += 1;
+            return Ok(sent + 1);
+        }
+
+        let Some(compiled) = compile_og_line(raw_line)? else {
+            return Ok(0);
+        };
+
+        match compiled {
+            OgCompiledLine::FinishSignal => {
+                self.model_signaled_finish = true;
+                Ok(0)
+            }
+            OgCompiledLine::Commands(payloads) => {
+                if payloads.is_empty() {
+                    return Ok(0);
+                }
+                let mut updates = Vec::with_capacity(payloads.len());
+                for payload in payloads {
+                    let command_id = self.alloc_command_id();
+                    updates.push(CommandUpdate::Ready {
+                        command_id,
+                        input_video_capture_ntp_ms: Some(self.capture_ntp_ms),
+                        command: payload,
+                    });
+                    self.emitted_commands += 1;
+                }
+                let n = updates.len();
+                if let Some(rx) = self.handle.send_command_updates(updates).await? {
+                    self.pending_outcomes.push(rx);
+                }
+                Ok(n)
+            }
+        }
+    }
+
+    pub async fn abort(mut self) -> Result<()> {
+        if let Some(cmd_id) = self.active_typing_id.take() {
+            let _ = self
+                .handle
+                .send_command_updates(vec![CommandUpdate::Cancelled {
+                    command_id: cmd_id,
+                    input_video_capture_ntp_ms: Some(self.capture_ntp_ms),
+                }])
+                .await?;
+        }
+        self.handle.abort_in_flight().await
+    }
+
+    pub async fn finish(self) -> Result<OgTurnSummary> {
+        self.finish_with_timeout(Duration::from_secs(10)).await
+    }
+
+    pub async fn finish_with_timeout(mut self, timeout: Duration) -> Result<OgTurnSummary> {
+        if !self.line_buf.trim().is_empty() || self.active_typing_id.is_some() {
+            let trailing = std::mem::take(&mut self.line_buf);
+            if self.active_typing_id.is_none()
+                && (self.emitted_commands > 0 || self.model_signaled_finish)
+            {
+                if let Err(err) = self.flush_complete_line(&trailing).await {
+                    tracing::warn!(
+                        trailing = %trailing.trim(),
+                        %err,
+                        "ignoring truncated trailing og fragment at stream EOF"
+                    );
+                }
+            } else {
+                let _ = self.flush_complete_line(&trailing).await?;
+            }
+        }
+
+        let mut summary = OgTurnSummary {
+            emitted_commands: self.emitted_commands,
+            terminal_batches: self.pending_outcomes.len(),
+            model_signaled_finish: self.model_signaled_finish,
+            ..Default::default()
+        };
+
+        let deadline = tokio::time::Instant::now() + timeout;
+        for rx in self.pending_outcomes {
+            let rem = deadline.saturating_duration_since(tokio::time::Instant::now());
+            if rem.is_zero() {
+                break;
+            }
+            if let Ok(Ok(outcome)) = tokio::time::timeout(rem, rx).await {
+                summary.held_modifiers = outcome.held_modifiers;
+                for item in outcome.results {
+                    if item.code.as_deref() == Some("stale_context") {
+                        summary.had_stale_context = true;
+                    }
+                    if item.status == "interrupted" {
+                        summary.was_interrupted = true;
+                    }
+                    summary.results.push(item);
+                }
+            }
+        }
+
+        Ok(summary)
+    }
+}
+
+/// Sanitize arbitrary UTF-8 note text into clean single-line `text1` entries
+/// (`computer.ink` `text1` commands forbid raw `\r` / `\n` inside a single entry).
+pub fn sanitize_ink_label_lines(text: &str) -> Vec<String> {
+    let mut lines = Vec::new();
+    for raw_line in text.lines() {
+        let cleaned: String = raw_line
+            .chars()
+            .map(|c| if c.is_control() { ' ' } else { c })
+            .collect::<String>()
+            .trim()
+            .to_string();
+        if !cleaned.is_empty() {
+            lines.push(cleaned);
+        }
+    }
+    lines
+}
+
+/// Build native floating glass note commands (`bg on [COLOR]` + 1-or-more `text1` lines)
+/// matching the `Command.Ink` wire schema.
+pub fn build_screen_note_ink_commands(
+    at: Point,
+    text: &str,
+    bg_color: Option<&str>,
+    text_color: Option<&str>,
+    size: Option<f64>,
+) -> Vec<CommandPayload> {
+    let lines = sanitize_ink_label_lines(text);
+    if lines.is_empty() {
+        return Vec::new();
+    }
+    let step_y = (size.unwrap_or(13.0) * 1.85).round() as i32;
+    let mut cmds = Vec::with_capacity(lines.len() + 1);
+    cmds.push(CommandPayload::Ink {
+        tool: "bg".to_string(),
+        gesture: Some("on".to_string()),
+        color: bg_color
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string),
+        size: None,
+        speed: None,
+        points: Vec::new(),
+        text: None,
+    });
+    for (idx, line) in lines.into_iter().enumerate() {
+        let y = at.y.saturating_add((idx as i32) * step_y.max(20));
+        cmds.push(CommandPayload::Ink {
+            tool: "text1".to_string(),
+            gesture: None,
+            color: text_color
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string),
+            size,
+            speed: None,
+            points: vec![format!("{},{}", at.x, y)],
+            text: Some(line),
+        });
+    }
+    cmds
+}
+
+fn strip_live_text_prefix(s: &str) -> Option<&str> {
+    if let Some(rest) = s.strip_prefix("text ") {
+        Some(rest)
+    } else if let Some(rest) = s.strip_prefix("computer.text ") {
+        Some(rest)
+    } else if let Some(rest) = s.strip_prefix("type ") {
+        Some(rest)
+    } else {
+        None
+    }
+}
+
+/// Compile a single `"og"` DSL line (or raw `CommandPayload` JSON line) into wire `CommandPayload`(s).
+/// Supports all 33 `Command.Kind`s, all 11 `computer.ink` tools, all 10 `computer.ink` gestures,
+/// compact forms (`move467,162`, `sleep250`, `scroll-360`), and ergonomic shorthands (`double_click`, `note X,Y:TEXT`).
+pub fn compile_og_line(raw: &str) -> Result<Option<OgCompiledLine>> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty()
+        || trimmed.starts_with('#')
+        || trimmed.starts_with("//")
+        || trimmed.starts_with("```")
+    {
+        return Ok(None);
+    }
+
+    // Raw JSON `CommandPayload` escape hatch (`{"type":"computer.move",...}`).
+    if trimmed.starts_with('{') {
+        let payload: CommandPayload = serde_json::from_str(trimmed)
+            .map_err(|e| anyhow!("invalid JSON CommandPayload `{trimmed}`: {e}"))?;
+        return Ok(Some(OgCompiledLine::Commands(vec![payload])));
+    }
+
+    // Compact no-space `move467,162` or `move+15,-20` or `move rel:15,-20`.
+    for prefix in ["computer.move", "move"] {
+        if let Some(after) = trimmed.strip_prefix(prefix) {
+            let after_ws = after.trim_start();
+            if !after_ws.is_empty()
+                && (after_ws.as_bytes()[0].is_ascii_digit()
+                    || after_ws.starts_with('-')
+                    || after_ws.starts_with('+')
+                    || after_ws.starts_with("rel:")
+                    || after_ws.starts_with('('))
+            {
+                let (x, y) = parse_coord_axes(after_ws)?;
+                return Ok(Some(OgCompiledLine::Commands(vec![CommandPayload::Move {
+                    x,
+                    y,
+                }])));
+            }
+        }
+    }
+
+    // Compact no-space `sleep250` (`"Use sleep or sleepMILLISECONDS."`).
+    for prefix in ["computer.sleep", "sleep"] {
+        if let Some(after) = trimmed.strip_prefix(prefix) {
+            if !after.is_empty() && after.as_bytes()[0].is_ascii_digit() {
+                let cleaned = after.trim_end_matches("ms").trim();
+                let ms: f64 = cleaned
+                    .parse()
+                    .map_err(|_| anyhow!("invalid sleep ms `{trimmed}`"))?;
+                return Ok(Some(OgCompiledLine::Commands(vec![CommandPayload::Sleep {
+                    ms: ms.max(0.0),
+                }])));
+            }
+        }
+    }
+
+    // Compact no-space `scroll-360` or `scroll-360,0` (`"Use scrollDY or scrollDY,DX with integer pixels."`).
+    for prefix in ["computer.scroll", "scroll"] {
+        if let Some(after) = trimmed.strip_prefix(prefix) {
+            if !after.is_empty()
+                && (after.as_bytes()[0].is_ascii_digit()
+                    || after.starts_with('-')
+                    || after.starts_with('+'))
+            {
+                let (dy, dx) = parse_compact_scroll_dy_dx(after)?;
+                return Ok(Some(OgCompiledLine::Commands(vec![
+                    CommandPayload::Scroll { dy, dx },
+                ])));
+            }
+        }
+    }
+
+    // Text / LiveTyping literal preserving interior spaces (`text ...`, NOT `text1 ...`!).
+    if let Some(rest) = strip_live_text_prefix(trimmed) {
+        return Ok(Some(OgCompiledLine::Commands(vec![CommandPayload::Text {
+            text: unescape_text_arg(rest),
+        }])));
+    }
+
+    let (head, rest) = match trimmed.find(char::is_whitespace) {
+        Some(idx) => (&trimmed[..idx], trimmed[idx..].trim()),
+        None => (trimmed, ""),
+    };
+    let op_lower = head.to_ascii_lowercase();
+    let op = op_lower.strip_prefix("computer.").unwrap_or(&op_lower);
+
+    match op {
+        "finish" | "done" | "complete" => Ok(Some(OgCompiledLine::FinishSignal)),
+        "stop" => Ok(Some(OgCompiledLine::Commands(vec![CommandPayload::Stop {}]))),
+        "hangup" => Ok(Some(OgCompiledLine::Commands(vec![
+            CommandPayload::Hangup {},
+        ]))),
+        "inspect" => Ok(Some(OgCompiledLine::Commands(vec![
+            CommandPayload::Inspect {},
+        ]))),
+        "release" => Ok(Some(OgCompiledLine::Commands(vec![
+            CommandPayload::Release {},
+        ]))),
+        "confirm.cancel" | "confirm_cancel" | "cancel_confirmation" => Ok(Some(
+            OgCompiledLine::Commands(vec![CommandPayload::ConfirmCancel {}]),
+        )),
+        "annotations.clear" | "annotations_clear" | "clear_annotations" | "clear" => Ok(Some(
+            OgCompiledLine::Commands(vec![CommandPayload::AnnotationsClear {}]),
+        )),
+        "canvas.list" | "canvas_list" => Ok(Some(OgCompiledLine::Commands(vec![
+            CommandPayload::CanvasList {},
+        ]))),
+        "click" => {
+            if !rest.is_empty() && rest.contains(',') {
+                let mut parts = rest.split_whitespace();
+                let coords = parts.next().unwrap_or("");
+                let (x, y) = parse_coord_axes(coords)?;
+                let button = normalize_button(parts.next().unwrap_or("left"));
+                Ok(Some(OgCompiledLine::Commands(vec![
+                    CommandPayload::Move { x, y },
+                    CommandPayload::Click { button },
+                ])))
+            } else {
+                let button = normalize_button(if rest.is_empty() { "left" } else { rest });
+                Ok(Some(OgCompiledLine::Commands(vec![CommandPayload::Click {
+                    button,
+                }])))
+            }
+        }
+        "double_click" | "dblclick" => {
+            if !rest.is_empty() && rest.contains(',') {
+                let mut parts = rest.split_whitespace();
+                let (x, y) = parse_coord_axes(parts.next().unwrap_or(""))?;
+                let button = normalize_button(parts.next().unwrap_or("left"));
+                Ok(Some(OgCompiledLine::Commands(vec![
+                    CommandPayload::Move { x, y },
+                    CommandPayload::Click {
+                        button: button.clone(),
+                    },
+                    CommandPayload::Click { button },
+                ])))
+            } else {
+                let button = normalize_button(if rest.is_empty() { "left" } else { rest });
+                Ok(Some(OgCompiledLine::Commands(vec![
+                    CommandPayload::Click {
+                        button: button.clone(),
+                    },
+                    CommandPayload::Click { button },
+                ])))
+            }
+        }
+        "right_click" => {
+            if !rest.is_empty() && rest.contains(',') {
+                let (x, y) = parse_coord_axes(rest)?;
+                Ok(Some(OgCompiledLine::Commands(vec![
+                    CommandPayload::Move { x, y },
+                    CommandPayload::Click {
+                        button: "right".to_string(),
+                    },
+                ])))
+            } else {
+                Ok(Some(OgCompiledLine::Commands(vec![CommandPayload::Click {
+                    button: "right".to_string(),
+                }])))
+            }
+        }
+        "drag" => {
+            let tokens: Vec<&str> = rest.split_whitespace().collect();
+            if tokens.len() >= 2 && tokens[0].contains(',') && tokens[1].contains(',') {
+                let (x1, y1) = parse_coord_axes(tokens[0])?;
+                let (x2, y2) = parse_coord_axes(tokens[1])?;
+                let button = normalize_button(tokens.get(2).copied().unwrap_or("left"));
+                Ok(Some(OgCompiledLine::Commands(vec![
+                    CommandPayload::Move { x: x1, y: y1 },
+                    CommandPayload::Drag { button },
+                    CommandPayload::Move { x: x2, y: y2 },
+                    CommandPayload::Release {},
+                ])))
+            } else if tokens.len() == 1 && tokens[0].contains(',') {
+                let (x2, y2) = parse_coord_axes(tokens[0])?;
+                Ok(Some(OgCompiledLine::Commands(vec![
+                    CommandPayload::Move { x: x2, y: y2 },
+                    CommandPayload::Drag {
+                        button: "left".to_string(),
+                    },
+                ])))
+            } else {
+                let button = normalize_button(if rest.is_empty() { "left" } else { rest });
+                Ok(Some(OgCompiledLine::Commands(vec![CommandPayload::Drag {
+                    button,
+                }])))
+            }
+        }
+        "scroll" => {
+            let (dy, dx) = parse_scroll_args(rest)?;
+            Ok(Some(OgCompiledLine::Commands(vec![
+                CommandPayload::Scroll { dy, dx },
+            ])))
+        }
+        "angle" => {
+            let degrees: f64 = rest
+                .parse()
+                .map_err(|_| anyhow!("invalid angle degrees `{rest}`"))?;
+            Ok(Some(OgCompiledLine::Commands(vec![CommandPayload::Angle {
+                degrees,
+            }])))
+        }
+        "press" | "key" => Ok(Some(OgCompiledLine::Commands(compile_press_sequence(
+            rest,
+        )?))),
+        "hold" => Ok(Some(OgCompiledLine::Commands(vec![compile_hold(rest)?]))),
+        "hotkey" => {
+            if rest.is_empty() {
+                bail!("hotkey requires a symbolic hotkey name");
+            }
+            Ok(Some(OgCompiledLine::Commands(vec![
+                CommandPayload::Hotkey {
+                    name: rest.trim().to_ascii_lowercase(),
+                },
+            ])))
+        }
+        "sleep" => {
+            if rest.is_empty() {
+                return Ok(Some(OgCompiledLine::Commands(vec![CommandPayload::Sleep {
+                    ms: 250.0,
+                }])));
+            }
+            let cleaned = rest.trim_end_matches("ms").trim();
+            let ms: f64 = cleaned
+                .parse()
+                .map_err(|_| anyhow!("invalid sleep ms `{rest}`"))?;
+            Ok(Some(OgCompiledLine::Commands(vec![CommandPayload::Sleep {
+                ms: ms.max(0.0),
+            }])))
+        }
+        "wait" => {
+            let timestamp: f64 = rest
+                .parse()
+                .map_err(|_| anyhow!("invalid wait timestamp `{rest}`"))?;
+            Ok(Some(OgCompiledLine::Commands(vec![CommandPayload::Wait {
+                timestamp,
+            }])))
+        }
+        "confirm" => {
+            // Supports `confirm cancel`, `confirm <ms> <X,Y> [action]`, AND `confirm <X,Y> [ms] [action]`!
+            if rest.eq_ignore_ascii_case("cancel") {
+                return Ok(Some(OgCompiledLine::Commands(vec![
+                    CommandPayload::ConfirmCancel {},
+                ])));
+            }
+            let mut parts = rest.splitn(3, char::is_whitespace);
+            let first = parts.next().unwrap_or("");
+            let second = parts.next();
+            let third = parts.next();
+            let (at, ms, action) = if first.contains(',') {
+                let at = parse_point(first)?;
+                let ms = second
+                    .and_then(|s| s.trim_end_matches("ms").parse::<f64>().ok())
+                    .unwrap_or(15_000.0);
+                let action = third
+                    .map(|s| unescape_text_arg(s.trim()))
+                    .filter(|s| !s.is_empty());
+                (at, ms, action)
+            } else {
+                let ms: f64 = first
+                    .trim_end_matches("ms")
+                    .parse()
+                    .map_err(|_| anyhow!("confirm requires `confirm MS X,Y` or `confirm X,Y MS`"))?;
+                let at = parse_point(second.unwrap_or(""))?;
+                let action = third
+                    .map(|s| unescape_text_arg(s.trim()))
+                    .filter(|s| !s.is_empty());
+                (at, ms, action)
+            };
+            Ok(Some(OgCompiledLine::Commands(vec![
+                CommandPayload::Confirm { at, ms, action },
+            ])))
+        }
+        "box" => {
+            let (from, to, style, drawing_id) = parse_two_point_shape(rest)?;
+            Ok(Some(OgCompiledLine::Commands(vec![CommandPayload::Box {
+                from,
+                to,
+                style,
+                drawing_id,
+            }])))
+        }
+        "fill" => {
+            let (from, to, style, drawing_id) = parse_two_point_shape(rest)?;
+            Ok(Some(OgCompiledLine::Commands(vec![CommandPayload::Fill {
+                from,
+                to,
+                style,
+                drawing_id,
+            }])))
+        }
+        "line" => {
+            let (from, to, style, drawing_id) = parse_two_point_shape(rest)?;
+            Ok(Some(OgCompiledLine::Commands(vec![CommandPayload::Line {
+                from,
+                to,
+                style,
+                drawing_id,
+            }])))
+        }
+        "rect" => {
+            let (from, to, radius, style, drawing_id) = parse_rounded_rect_shape(rest)?;
+            Ok(Some(OgCompiledLine::Commands(vec![CommandPayload::Rect {
+                from,
+                to,
+                radius,
+                style,
+                drawing_id,
+            }])))
+        }
+        "platter" => {
+            let (from, to, radius, style, drawing_id) = parse_rounded_rect_shape(rest)?;
+            Ok(Some(OgCompiledLine::Commands(vec![
+                CommandPayload::Platter {
+                    from,
+                    to,
+                    radius,
+                    style,
+                    drawing_id,
+                },
+            ])))
+        }
+        "circle" => {
+            let (center, radius, style, drawing_id) = parse_circle_shape(rest)?;
+            Ok(Some(OgCompiledLine::Commands(vec![
+                CommandPayload::Circle {
+                    center,
+                    radius,
+                    style,
+                    drawing_id,
+                },
+            ])))
+        }
+        "arc" => {
+            let (center, radius, start_degrees, end_degrees, style, drawing_id) =
+                parse_arc_shape(rest)?;
+            Ok(Some(OgCompiledLine::Commands(vec![CommandPayload::Arc {
+                center,
+                radius,
+                start_degrees,
+                end_degrees,
+                style,
+                drawing_id,
+            }])))
+        }
+        "polyline" => {
+            let (points, style, drawing_id) = parse_polyline_shape(rest)?;
+            Ok(Some(OgCompiledLine::Commands(vec![
+                CommandPayload::Polyline {
+                    points,
+                    style,
+                    drawing_id,
+                },
+            ])))
+        }
+        "label" => {
+            let (at, text, style, drawing_id) = parse_label_command(rest)?;
+            Ok(Some(OgCompiledLine::Commands(vec![CommandPayload::Label {
+                at,
+                text,
+                style,
+                drawing_id,
+            }])))
+        }
+        "canvas" => {
+            let payload = parse_canvas_command(rest)?;
+            Ok(Some(OgCompiledLine::Commands(vec![payload])))
+        }
+        // Ergonomic floating glass note shorthand: `note [BG_COLOR] X,Y:TEXT` -> `bg on [BG_COLOR]` + `text1 X,Y:TEXT`!
+        "note" => {
+            let cmds = parse_note_shorthand(rest)?;
+            Ok(Some(OgCompiledLine::Commands(cmds)))
+        }
+        // Direct top-level `computer.ink` tools (`pen`..`pen7`, `bg`, `eraser`/`erase`, `selection`, `text1`)
+        // AND prefixed `ink <tool> ...`!
+        "pen" | "pen2" | "pen3" | "pen4" | "pen5" | "pen6" | "pen7" | "bg" | "eraser"
+        | "erase" | "selection" | "text1" => {
+            let canonical_tool = if op == "erase" { "eraser" } else { op };
+            let cmds = parse_ink_tool_command(canonical_tool, rest)?;
+            Ok(Some(OgCompiledLine::Commands(cmds)))
+        }
+        "ink" => {
+            let (tool_tok, tool_rest) = match rest.find(char::is_whitespace) {
+                Some(i) => (&rest[..i], rest[i..].trim()),
+                None => (rest, ""),
+            };
+            let tool_low = tool_tok.to_ascii_lowercase();
+            let canonical_tool = match tool_low.as_str() {
+                "" => "pen",
+                "erase" => "eraser",
+                other => other,
+            };
+            let cmds = parse_ink_tool_command(canonical_tool, tool_rest)?;
+            Ok(Some(OgCompiledLine::Commands(cmds)))
+        }
+        "task.activate" | "task_activate" | "activate" => {
+            let task_id: u64 = rest.parse()?;
+            Ok(Some(OgCompiledLine::Commands(vec![
+                CommandPayload::TaskActivate { task_id },
+            ])))
+        }
+        "task.dismiss" | "task_dismiss" | "dismiss" => {
+            let task_id: u64 = rest.parse()?;
+            Ok(Some(OgCompiledLine::Commands(vec![
+                CommandPayload::TaskDismiss { task_id },
+            ])))
+        }
+        "task.finish" | "task_finish" => {
+            let task_id: u64 = rest.parse()?;
+            Ok(Some(OgCompiledLine::Commands(vec![
+                CommandPayload::TaskFinish { task_id },
+            ])))
+        }
+        _ => bail!("unrecognized og command `{trimmed}`"),
+    }
+}
+
+fn parse_ink_tool_command(tool: &str, rest: &str) -> Result<Vec<CommandPayload>> {
+    match tool {
+        "text1" => parse_ink_text1(rest),
+        "bg" => Ok(vec![parse_ink_bg(rest)?]),
+        "selection" => Ok(vec![parse_ink_selection(rest)?]),
+        "pen" | "pen2" | "pen3" | "pen4" | "pen5" | "pen6" | "pen7" | "eraser" => {
+            Ok(vec![parse_ink_stroke_tool(tool, rest)?])
+        }
+        other => {
+            let points: Vec<String> = rest.split_whitespace().map(str::to_string).collect();
+            Ok(vec![CommandPayload::Ink {
+                tool: other.to_string(),
+                gesture: None,
+                color: None,
+                size: None,
+                speed: None,
+                points,
+                text: None,
+            }])
+        }
+    }
+}
+
+/// `Use text1 [COLOR] [SIZE] X,Y:TEXT. Only text1 accepts text.` (or `text1 up` -> `lift`).
+fn parse_ink_text1(rest: &str) -> Result<Vec<CommandPayload>> {
+    let r = rest.trim();
+    if r.eq_ignore_ascii_case("up") || r.eq_ignore_ascii_case("lift") {
+        return Ok(vec![CommandPayload::Ink {
+            tool: "text1".to_string(),
+            gesture: Some("lift".to_string()),
+            color: None,
+            size: None,
+            speed: None,
+            points: Vec::new(),
+            text: None,
+        }]);
+    }
+    // Locate `X,Y:TEXT` (or fallback `X,Y TEXT`).
+    let mut color: Option<String> = None;
+    let mut size: Option<f64> = None;
+    let (header, raw_text) = if let Some(colon_idx) = find_coord_colon_split(r) {
+        (&r[..colon_idx], r[colon_idx + 1..].trim())
+    } else {
+        // Fallback: `text1 [COLOR] [SIZE] X,Y Some label text`
+        let mut coord_end = None;
+        let mut cursor = 0usize;
+        for tok in r.split_whitespace() {
+            let idx = r[cursor..].find(tok).unwrap_or(0) + cursor;
+            cursor = idx + tok.len();
+            if is_ink_point_token(tok) {
+                coord_end = Some(cursor);
+                break;
+            }
+        }
+        let Some(end) = coord_end else {
+            bail!("text1 requires `X,Y:TEXT`");
+        };
+        (&r[..end], r[end..].trim().trim_start_matches(':').trim())
+    };
+
+    let mut point_str: Option<String> = None;
+    for tok in header.split_whitespace() {
+        if is_ink_point_token(tok) && point_str.is_none() {
+            let p = parse_point(tok)?;
+            point_str = Some(format!("{},{}", p.x, p.y));
+        } else if let Ok(sz) = tok.parse::<f64>() {
+            if sz > 0.0 {
+                size = Some(sz);
+            }
+        } else if is_color_token(tok) {
+            color = Some(tok.to_string());
+        }
+    }
+    let pt = point_str.ok_or_else(|| anyhow!("text1 missing `X,Y` starting coordinate"))?;
+    let pt_parsed = parse_point(&pt)?;
+    let unescaped = unescape_text_arg(raw_text);
+    let lines = sanitize_ink_label_lines(&unescaped);
+    if lines.is_empty() {
+        bail!("text1 requires non-empty label text");
+    }
+    let step_y = (size.unwrap_or(13.0) * 1.85).round() as i32;
+    let mut out = Vec::with_capacity(lines.len());
+    for (idx, line) in lines.into_iter().enumerate() {
+        let y = pt_parsed.y.saturating_add((idx as i32) * step_y.max(20));
+        out.push(CommandPayload::Ink {
+            tool: "text1".to_string(),
+            gesture: None,
+            color: color.clone(),
+            size,
+            speed: None,
+            points: vec![format!("{},{}", pt_parsed.x, y)],
+            text: Some(line),
+        });
+    }
+    Ok(out)
+}
+
+/// `note [BG_COLOR] [SIZE] X,Y:TEXT` -> `bg on [BG_COLOR]` + `text1 [SIZE] X,Y:TEXT`.
+fn parse_note_shorthand(rest: &str) -> Result<Vec<CommandPayload>> {
+    let r = rest.trim();
+    let (header, raw_text) = if let Some(colon_idx) = find_coord_colon_split(r) {
+        (&r[..colon_idx], r[colon_idx + 1..].trim())
+    } else {
+        let mut coord_end = None;
+        let mut cursor = 0usize;
+        for tok in r.split_whitespace() {
+            let idx = r[cursor..].find(tok).unwrap_or(0) + cursor;
+            cursor = idx + tok.len();
+            if is_ink_point_token(tok) {
+                coord_end = Some(cursor);
+                break;
+            }
+        }
+        let Some(end) = coord_end else {
+            bail!("note requires `note [COLOR] X,Y:TEXT`");
+        };
+        (&r[..end], r[end..].trim())
+    };
+
+    let mut bg_color: Option<String> = None;
+    let mut size: Option<f64> = None;
+    let mut at: Option<Point> = None;
+    for tok in header.split_whitespace() {
+        if is_ink_point_token(tok) && at.is_none() {
+            at = Some(parse_point(tok)?);
+        } else if let Ok(sz) = tok.parse::<f64>() {
+            if sz > 0.0 {
+                size = Some(sz);
+            }
+        } else if is_color_token(tok) {
+            bg_color = Some(tok.to_string());
+        }
+    }
+    let at = at.ok_or_else(|| anyhow!("note missing `X,Y` coordinate"))?;
+    let text = unescape_text_arg(raw_text);
+    let cmds = build_screen_note_ink_commands(at, &text, bg_color.as_deref(), None, size);
+    if cmds.is_empty() {
+        bail!("note text must not be empty");
+    }
+    Ok(cmds)
+}
+
+/// `bg on [COLOR]`, `bg off`, `bg move [@SPEED] X,Y`, `bg down [COLOR] [SIZE] [X,Y ...]`, `bg up`.
+fn parse_ink_bg(rest: &str) -> Result<CommandPayload> {
+    let tokens: Vec<&str> = rest.split_whitespace().collect();
+    let Some(&first) = tokens.first() else {
+        return Ok(CommandPayload::Ink {
+            tool: "bg".to_string(),
+            gesture: Some("on".to_string()),
+            color: None,
+            size: None,
+            speed: None,
+            points: Vec::new(),
+            text: None,
+        });
+    };
+    match first.to_ascii_lowercase().as_str() {
+        "on" => {
+            let color = tokens.get(1).copied().filter(|s| is_color_token(s)).map(str::to_string);
+            Ok(CommandPayload::Ink {
+                tool: "bg".to_string(),
+                gesture: Some("on".to_string()),
+                color,
+                size: None,
+                speed: None,
+                points: Vec::new(),
+                text: None,
+            })
+        }
+        "off" => Ok(CommandPayload::Ink {
+            tool: "bg".to_string(),
+            gesture: Some("off".to_string()),
+            color: None,
+            size: None,
+            speed: None,
+            points: Vec::new(),
+            text: None,
+        }),
+        "up" | "lift" => Ok(CommandPayload::Ink {
+            tool: "bg".to_string(),
+            gesture: Some("lift".to_string()),
+            color: None,
+            size: None,
+            speed: None,
+            points: Vec::new(),
+            text: None,
+        }),
+        "move" => {
+            let mut speed = None;
+            let mut points = Vec::new();
+            for &tok in &tokens[1..] {
+                if let Some(sp) = tok.strip_prefix('@') {
+                    speed = Some(sp.parse::<f64>()?);
+                } else if is_ink_point_token(tok) {
+                    points.push(tok.to_string());
+                }
+            }
+            Ok(CommandPayload::Ink {
+                tool: "bg".to_string(),
+                gesture: Some("move".to_string()),
+                color: None,
+                size: None,
+                speed,
+                points,
+                text: None,
+            })
+        }
+        "down" => {
+            let mut color = None;
+            let mut size = None;
+            let mut speed = None;
+            let mut points = Vec::new();
+            for &tok in &tokens[1..] {
+                if let Some(sp) = tok.strip_prefix('@') {
+                    speed = Some(sp.parse::<f64>()?);
+                } else if is_ink_point_token(tok) {
+                    points.push(tok.to_string());
+                } else if let Ok(sz) = tok.parse::<f64>() {
+                    size = Some(sz);
+                } else if is_color_token(tok) {
+                    color = Some(tok.to_string());
+                }
+            }
+            Ok(CommandPayload::Ink {
+                tool: "bg".to_string(),
+                gesture: Some("down".to_string()),
+                color,
+                size,
+                speed,
+                points,
+                text: None,
+            })
+        }
+        _ => {
+            // Bare `bg blue` -> `bg on blue`
+            let color = if is_color_token(first) {
+                Some(first.to_string())
+            } else {
+                None
+            };
+            Ok(CommandPayload::Ink {
+                tool: "bg".to_string(),
+                gesture: Some("on".to_string()),
+                color,
+                size: None,
+                speed: None,
+                points: Vec::new(),
+                text: None,
+            })
+        }
+    }
+}
+
+/// `selection X1,Y1 X2,Y2 ...`, `selection up [X,Y]`, `selection copy`, `selection cut`, `selection paste [X,Y]`.
+fn parse_ink_selection(rest: &str) -> Result<CommandPayload> {
+    let tokens: Vec<&str> = rest.split_whitespace().collect();
+    if let Some(&first) = tokens.first() {
+        match first.to_ascii_lowercase().as_str() {
+            "copy" => {
+                return Ok(CommandPayload::Ink {
+                    tool: "selection".to_string(),
+                    gesture: Some("copy".to_string()),
+                    color: None,
+                    size: None,
+                    speed: None,
+                    points: Vec::new(),
+                    text: None,
+                });
+            }
+            "cut" => {
+                return Ok(CommandPayload::Ink {
+                    tool: "selection".to_string(),
+                    gesture: Some("cut".to_string()),
+                    color: None,
+                    size: None,
+                    speed: None,
+                    points: Vec::new(),
+                    text: None,
+                });
+            }
+            "paste" => {
+                let points: Vec<String> = tokens[1..]
+                    .iter()
+                    .copied()
+                    .filter(|t| is_ink_point_token(t))
+                    .map(str::to_string)
+                    .collect();
+                return Ok(CommandPayload::Ink {
+                    tool: "selection".to_string(),
+                    gesture: Some("paste".to_string()),
+                    color: None,
+                    size: None,
+                    speed: None,
+                    points,
+                    text: None,
+                });
+            }
+            "up" | "lift" => {
+                let points: Vec<String> = tokens[1..]
+                    .iter()
+                    .copied()
+                    .filter(|t| is_ink_point_token(t))
+                    .map(str::to_string)
+                    .collect();
+                return Ok(CommandPayload::Ink {
+                    tool: "selection".to_string(),
+                    gesture: Some("lift".to_string()),
+                    color: None,
+                    size: None,
+                    speed: None,
+                    points,
+                    text: None,
+                });
+            }
+            _ => {}
+        }
+    }
+    let points: Vec<String> = tokens
+        .into_iter()
+        .filter(|t| is_ink_point_token(t))
+        .map(str::to_string)
+        .collect();
+    Ok(CommandPayload::Ink {
+        tool: "selection".to_string(),
+        gesture: None,
+        color: None,
+        size: None,
+        speed: None,
+        points,
+        text: None,
+    })
+}
+
+/// `pen`..`pen7` & `eraser`: `<tool> [up | hold | stroke] [COLOR] [SIZE] [@SPEED] [X1,Y1 X2,Y2 ...]`.
+fn parse_ink_stroke_tool(tool: &str, rest: &str) -> Result<CommandPayload> {
+    let mut gesture: Option<String> = None;
+    let mut color: Option<String> = None;
+    let mut size: Option<f64> = None;
+    let mut speed: Option<f64> = None;
+    let mut points: Vec<String> = Vec::new();
+
+    for tok in rest.split_whitespace() {
+        let low = tok.to_ascii_lowercase();
+        match low.as_str() {
+            "up" | "lift" if points.is_empty() => {
+                gesture = Some("lift".to_string());
+            }
+            "hold" if points.is_empty() => {
+                gesture = Some("hold".to_string());
+            }
+            "stroke" if points.is_empty() => {
+                gesture = Some("stroke".to_string());
+            }
+            _ => {
+                if let Some(sp) = tok.strip_prefix('@') {
+                    speed = Some(sp.parse::<f64>()?);
+                } else if is_ink_point_token(tok) {
+                    points.push(tok.to_string());
+                } else if let Ok(sz) = tok.parse::<f64>() {
+                    if sz > 0.0 {
+                        size = Some(sz);
+                    }
+                } else if is_color_token(tok) && color.is_none() {
+                    color = Some(tok.to_string());
+                }
+            }
+        }
+    }
+
+    Ok(CommandPayload::Ink {
+        tool: tool.to_string(),
+        gesture,
+        color,
+        size,
+        speed,
+        points,
+        text: None,
+    })
+}
+
+fn find_coord_colon_split(s: &str) -> Option<usize> {
+    // Look for `X,Y:` where `X,Y` immediately precedes `:`.
+    for (idx, ch) in s.char_indices() {
+        if ch == ':' {
+            let before = s[..idx].trim_end();
+            let last_tok = before.split_whitespace().last().unwrap_or("");
+            if is_ink_point_token(last_tok) {
+                return Some(idx);
+            }
+        }
+    }
+    None
+}
+
+fn is_ink_point_token(tok: &str) -> bool {
+    let cleaned = tok.trim_matches(|c| c == '(' || c == ')');
+    let Some((a, b)) = cleaned.split_once(',') else {
+        return false;
+    };
+    !a.is_empty()
+        && !b.is_empty()
+        && !b.contains(',')
+        && a.chars().all(|c| c.is_ascii_digit() || matches!(c, '+' | '-' | '.'))
+        && b.chars().all(|c| c.is_ascii_digit() || matches!(c, '+' | '-' | '.'))
+}
+
+fn is_color_token(tok: &str) -> bool {
+    if tok.starts_with('#') && (tok.len() == 4 || tok.len() == 7 || tok.len() == 9) {
+        return tok[1..].chars().all(|c| c.is_ascii_hexdigit());
+    }
+    !tok.contains(':')
+        && !tok.contains(',')
+        && tok.chars().all(|c| c.is_ascii_alphabetic() || c == '_' || c == '-')
+}
+
+fn parse_point(token: &str) -> Result<Point> {
+    let cleaned = token.trim().trim_matches(|c| c == '(' || c == ')');
+    let (xs, ys) = cleaned
+        .split_once(',')
+        .ok_or_else(|| anyhow!("expected `X,Y` point, got `{token}`"))?;
+    let x: i32 = xs.trim().parse()?;
+    let y: i32 = ys.trim().parse()?;
+    Ok(Point { x, y })
+}
+
+fn parse_coord_axes(token: &str) -> Result<(CoordinateAxis, CoordinateAxis)> {
+    let cleaned = token.trim();
+    if let Some(rel) = cleaned.strip_prefix("rel:") {
+        let p = parse_point(rel)?;
+        return Ok((CoordinateAxis::Relative(p.x), CoordinateAxis::Relative(p.y)));
+    }
+    let cleaned = cleaned.trim_matches(|c| c == '(' || c == ')');
+    let (xs, ys) = cleaned
+        .split_once(',')
+        .ok_or_else(|| anyhow!("expected `X,Y` coordinates, got `{token}`"))?;
+    let xs = xs.trim();
+    let ys = ys.trim();
+    let x = if let Some(r) = xs.strip_prefix("rel:") {
+        CoordinateAxis::Relative(r.parse()?)
+    } else if xs.starts_with('+') || xs.starts_with('-') {
+        CoordinateAxis::Relative(xs.parse()?)
+    } else {
+        CoordinateAxis::Absolute(xs.parse()?)
+    };
+    let y = if let Some(r) = ys.strip_prefix("rel:") {
+        CoordinateAxis::Relative(r.parse()?)
+    } else if ys.starts_with('+') || ys.starts_with('-') {
+        CoordinateAxis::Relative(ys.parse()?)
+    } else {
+        CoordinateAxis::Absolute(ys.parse()?)
+    };
+    Ok((x, y))
+}
+
+fn normalize_button(s: &str) -> String {
+    match s.trim().to_ascii_lowercase().as_str() {
+        "right" | "secondary" => "right".to_string(),
+        "middle" | "center" => "middle".to_string(),
+        _ => "left".to_string(),
+    }
+}
+
+fn parse_compact_scroll_dy_dx(after: &str) -> Result<(i32, i32)> {
+    let r = after.trim();
+    if let Some((dy_s, dx_s)) = r.split_once(',') {
+        Ok((dy_s.trim().parse()?, dx_s.trim().parse()?))
+    } else {
+        Ok((r.parse()?, 0))
+    }
+}
+
+fn parse_scroll_args(rest: &str) -> Result<(i32, i32)> {
+    let r = rest.trim();
+    if r.is_empty() {
+        return Ok((-300, 0));
+    }
+    if r.contains("dy=") || r.contains("dx=") {
+        let mut dy = 0i32;
+        let mut dx = 0i32;
+        for part in r.split(|c: char| c.is_whitespace() || c == ',') {
+            if let Some(v) = part.strip_prefix("dy=") {
+                dy = v.parse()?;
+            } else if let Some(v) = part.strip_prefix("dx=") {
+                dx = v.parse()?;
+            }
+        }
+        return Ok((dy, dx));
+    }
+    if let Some((a, b)) = r.split_once(',') {
+        let first: i32 = a.trim().parse()?;
+        let second: i32 = b.trim().parse()?;
+        return Ok((second, first));
+    }
+    let parts: Vec<&str> = r.split_whitespace().collect();
+    if parts.len() == 2 {
+        match parts[0].to_ascii_lowercase().as_str() {
+            "down" => return Ok((-parts[1].parse::<i32>()?.abs(), 0)),
+            "up" => return Ok((parts[1].parse::<i32>()?.abs(), 0)),
+            "left" => return Ok((0, -parts[1].parse::<i32>()?.abs())),
+            "right" => return Ok((0, parts[1].parse::<i32>()?.abs())),
+            _ => {
+                let dy: i32 = parts[0].parse()?;
+                let dx: i32 = parts[1].parse()?;
+                return Ok((dy, dx));
+            }
+        }
+    }
+    match r.to_ascii_lowercase().as_str() {
+        "down" => Ok((-360, 0)),
+        "up" => Ok((360, 0)),
+        "left" => Ok((0, -360)),
+        "right" => Ok((0, 360)),
+        _ => Ok((r.parse()?, 0)),
+    }
+}
+
+fn normalize_key_or_char(raw: &str) -> (Option<String>, Option<String>) {
+    let trimmed = raw.trim();
+    let lower = trimmed.to_ascii_lowercase();
+    let mapped = match lower.as_str() {
+        "return" | "enter" => Some("return"),
+        "tab" => Some("tab"),
+        "esc" | "escape" => Some("escape"),
+        "space" | "spacebar" => Some("space"),
+        "backspace" | "delete" => Some("delete"),
+        "forward_delete" | "forwarddelete" | "del" => Some("forward_delete"),
+        "up" | "arrowup" | "up_arrow" => Some("up"),
+        "down" | "arrowdown" | "down_arrow" => Some("down"),
+        "left" | "arrowleft" | "left_arrow" => Some("left"),
+        "right" | "arrowright" | "right_arrow" => Some("right"),
+        "home" => Some("home"),
+        "end" => Some("end"),
+        "pageup" | "page_up" => Some("page_up"),
+        "pagedown" | "page_down" => Some("page_down"),
+        "help" => Some("help"),
+        "cmd" | "command" | "meta" | "super" => Some("command"),
+        "shift" => Some("shift"),
+        "alt" | "opt" | "option" => Some("option"),
+        "ctrl" | "control" => Some("control"),
+        "f1" => Some("f1"),
+        "f2" => Some("f2"),
+        "f3" => Some("f3"),
+        "f4" => Some("f4"),
+        "f5" => Some("f5"),
+        "f6" => Some("f6"),
+        "f7" => Some("f7"),
+        "f8" => Some("f8"),
+        "f9" => Some("f9"),
+        "f10" => Some("f10"),
+        "f11" => Some("f11"),
+        "f12" => Some("f12"),
+        "f13" => Some("f13"),
+        "f14" => Some("f14"),
+        "f15" => Some("f15"),
+        "f16" => Some("f16"),
+        "f17" => Some("f17"),
+        "f18" => Some("f18"),
+        "f19" => Some("f19"),
+        "f20" => Some("f20"),
+        _ => None,
+    };
+    if let Some(k) = mapped {
+        (Some(k.to_string()), None)
+    } else if trimmed.chars().count() == 1 {
+        (None, Some(trimmed.to_string()))
+    } else {
+        (Some(lower), None)
+    }
+}
+
+fn compile_press_sequence(rest: &str) -> Result<Vec<CommandPayload>> {
+    let r = rest.trim();
+    if r.is_empty() {
+        bail!("press requires a key or shortcut");
+    }
+    if r.contains('+') && r.len() > 1 {
+        let parts: Vec<&str> = r
+            .split('+')
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .collect();
+        if parts.len() >= 2 {
+            let mut seq = Vec::with_capacity(parts.len() + 1);
+            for &mod_part in &parts[..parts.len() - 1] {
+                let (key, character) = normalize_key_or_char(mod_part);
+                seq.push(CommandPayload::Hold { key, character });
+            }
+            let (key, character) = normalize_key_or_char(parts[parts.len() - 1]);
+            seq.push(CommandPayload::Press { key, character });
+            seq.push(CommandPayload::Release {});
+            return Ok(seq);
+        }
+    }
+    let (key, character) = normalize_key_or_char(r);
+    Ok(vec![CommandPayload::Press { key, character }])
+}
+
+fn compile_hold(rest: &str) -> Result<CommandPayload> {
+    let r = rest.trim();
+    if r.is_empty() {
+        bail!("hold requires key, character, or button");
+    }
+    let lower = r.to_ascii_lowercase();
+    // On the wire, `computer.hold` only decodes keyboard `key`/`character`, whereas mouse button
+    // press-and-hold is `computer.drag` (`{"type":"computer.drag","button":"left"}`).
+    if matches!(lower.as_str(), "left" | "right" | "middle") {
+        return Ok(CommandPayload::Drag { button: lower });
+    }
+    if let Some(btn) = lower.strip_prefix("button:") {
+        return Ok(CommandPayload::Drag {
+            button: normalize_button(btn),
+        });
+    }
+    let (key, character) = normalize_key_or_char(r);
+    Ok(CommandPayload::Hold { key, character })
+}
+
+/// Parse trailing `[COLOR] [fill COLOR] [stroke COLOR] [tint COLOR] [width N] [radius N] [style STYLE] [id NAME]` modifiers.
+fn parse_shape_modifiers(
+    tokens: &[&str],
+) -> (Option<DrawStyle>, Option<f64>, Option<String>) {
+    let mut style = DrawStyle::default();
+    let mut has_style = false;
+    let mut radius: Option<f64> = None;
+    let mut drawing_id: Option<String> = None;
+
+    let mut i = 0usize;
+    while i < tokens.len() {
+        let tok = tokens[i];
+        let low = tok.to_ascii_lowercase();
+        match low.as_str() {
+            "fill" | "tint" if i + 1 < tokens.len() => {
+                style.fill = Some(tokens[i + 1].to_string());
+                has_style = true;
+                i += 2;
+                continue;
+            }
+            "stroke" if i + 1 < tokens.len() => {
+                style.stroke = Some(tokens[i + 1].to_string());
+                has_style = true;
+                i += 2;
+                continue;
+            }
+            "color" if i + 1 < tokens.len() => {
+                style.text_color = Some(tokens[i + 1].to_string());
+                has_style = true;
+                i += 2;
+                continue;
+            }
+            "width" if i + 1 < tokens.len() => {
+                if let Ok(w) = tokens[i + 1].parse::<f64>() {
+                    style.line_width = Some(w);
+                    has_style = true;
+                }
+                i += 2;
+                continue;
+            }
+            "radius" if i + 1 < tokens.len() => {
+                if let Ok(r) = tokens[i + 1].parse::<f64>() {
+                    radius = Some(r);
+                }
+                i += 2;
+                continue;
+            }
+            "style" if i + 1 < tokens.len() => {
+                style.text_style = Some(tokens[i + 1].to_string());
+                has_style = true;
+                i += 2;
+                continue;
+            }
+            "size" if i + 1 < tokens.len() => {
+                if let Ok(sz) = tokens[i + 1].parse::<f64>() {
+                    style.font_size = Some(sz);
+                    has_style = true;
+                }
+                i += 2;
+                continue;
+            }
+            "id" if i + 1 < tokens.len() => {
+                drawing_id = Some(tokens[i + 1].to_string());
+                i += 2;
+                continue;
+            }
+            _ => {
+                if let Ok(num) = tok.parse::<f64>() {
+                    if radius.is_none() {
+                        radius = Some(num);
+                    }
+                } else if is_color_token(tok) && style.stroke.is_none() && style.text_color.is_none() {
+                    style.stroke = Some(tok.to_string());
+                    has_style = true;
+                } else if drawing_id.is_none() {
+                    drawing_id = Some(tok.to_string());
+                }
+                i += 1;
+            }
+        }
+    }
+
+    (if has_style { Some(style) } else { None }, radius, drawing_id)
+}
+
+/// Supports BOTH `X1,Y1,X2,Y2 ...` (OpenAI 4-tuple) AND `X1,Y1 X2,Y2 ...`.
+fn split_two_points<'a>(tokens: &'a [&'a str]) -> Result<(Point, Point, &'a [&'a str])> {
+    let Some(&first) = tokens.first() else {
+        bail!("shape requires coordinates");
+    };
+    let parts: Vec<&str> = first.split(',').collect();
+    if parts.len() == 4 {
+        let from = Point {
+            x: parts[0].trim().parse()?,
+            y: parts[1].trim().parse()?,
+        };
+        let to = Point {
+            x: parts[2].trim().parse()?,
+            y: parts[3].trim().parse()?,
+        };
+        return Ok((from, to, &tokens[1..]));
+    }
+    if tokens.len() < 2 {
+        bail!("shape requires `X1,Y1,X2,Y2` or `X1,Y1 X2,Y2`");
+    }
+    let from = parse_point(tokens[0])?;
+    let to = parse_point(tokens[1])?;
+    Ok((from, to, &tokens[2..]))
+}
+
+fn parse_two_point_shape(
+    rest: &str,
+) -> Result<(Point, Point, Option<DrawStyle>, Option<String>)> {
+    let tokens: Vec<&str> = rest.split_whitespace().collect();
+    let (from, to, rem) = split_two_points(&tokens)?;
+    let (style, _radius, drawing_id) = parse_shape_modifiers(rem);
+    Ok((from, to, style, drawing_id))
+}
+
+fn parse_rounded_rect_shape(
+    rest: &str,
+) -> Result<(Point, Point, Option<f64>, Option<DrawStyle>, Option<String>)> {
+    let tokens: Vec<&str> = rest.split_whitespace().collect();
+    let (from, to, rem) = split_two_points(&tokens)?;
+    let (style, radius, drawing_id) = parse_shape_modifiers(rem);
+    Ok((from, to, radius, style, drawing_id))
+}
+
+/// Supports BOTH `circle CX,CY,R ...` AND `circle CX,CY R ...`.
+fn parse_circle_shape(
+    rest: &str,
+) -> Result<(Point, i32, Option<DrawStyle>, Option<String>)> {
+    let tokens: Vec<&str> = rest.split_whitespace().collect();
+    let Some(&first) = tokens.first() else {
+        bail!("circle requires `CX,CY,R` or `CX,CY R`");
+    };
+    let parts: Vec<&str> = first.split(',').collect();
+    let (center, radius, rem) = if parts.len() == 3 {
+        let c = Point {
+            x: parts[0].trim().parse()?,
+            y: parts[1].trim().parse()?,
+        };
+        let r: i32 = parts[2].trim().parse()?;
+        (c, r, &tokens[1..])
+    } else {
+        if tokens.len() < 2 {
+            bail!("circle requires `CX,CY,R` or `CX,CY R`");
+        }
+        let c = parse_point(tokens[0])?;
+        let r: i32 = tokens[1].parse()?;
+        (c, r, &tokens[2..])
+    };
+    let (style, _rad, drawing_id) = parse_shape_modifiers(rem);
+    Ok((center, radius, style, drawing_id))
+}
+
+/// Supports BOTH `arc CX,CY,R,START,END ...` AND `arc CX,CY R START END ...`.
+fn parse_arc_shape(
+    rest: &str,
+) -> Result<(Point, i32, i32, i32, Option<DrawStyle>, Option<String>)> {
+    let tokens: Vec<&str> = rest.split_whitespace().collect();
+    let Some(&first) = tokens.first() else {
+        bail!("arc requires `CX,CY,R,START,END` or `CX,CY R START END`");
+    };
+    let parts: Vec<&str> = first.split(',').collect();
+    let (center, radius, start_degrees, end_degrees, rem) = if parts.len() == 5 {
+        let c = Point {
+            x: parts[0].trim().parse()?,
+            y: parts[1].trim().parse()?,
+        };
+        let r: i32 = parts[2].trim().parse()?;
+        let s: i32 = parts[3].trim().parse()?;
+        let e: i32 = parts[4].trim().parse()?;
+        (c, r, s, e, &tokens[1..])
+    } else {
+        if tokens.len() < 4 {
+            bail!("arc requires `CX,CY,R,START,END` or `CX,CY R START END`");
+        }
+        let c = parse_point(tokens[0])?;
+        let r: i32 = tokens[1].parse()?;
+        let s: i32 = tokens[2].parse()?;
+        let e: i32 = tokens[3].parse()?;
+        (c, r, s, e, &tokens[4..])
+    };
+    let (style, _rad, drawing_id) = parse_shape_modifiers(rem);
+    Ok((center, radius, start_degrees, end_degrees, style, drawing_id))
+}
+
+fn parse_polyline_shape(
+    rest: &str,
+) -> Result<(Vec<Point>, Option<DrawStyle>, Option<String>)> {
+    let tokens: Vec<&str> = rest.split_whitespace().collect();
+    let mut points = Vec::new();
+    let mut idx = 0usize;
+    while idx < tokens.len() && is_ink_point_token(tokens[idx]) {
+        points.push(parse_point(tokens[idx])?);
+        idx += 1;
+    }
+    if points.len() < 2 {
+        bail!("polyline requires >= 2 points");
+    }
+    let (style, _rad, drawing_id) = parse_shape_modifiers(&tokens[idx..]);
+    Ok((points, style, drawing_id))
+}
+
+/// Supports `label X,Y [COLOR] [style STYLE | size N] [id NAME] : TEXT` AND `label X,Y TEXT`.
+fn parse_label_command(
+    rest: &str,
+) -> Result<(Point, String, Option<DrawStyle>, Option<String>)> {
+    let r = rest.trim();
+    if let Some((before_colon, after_colon)) = r.split_once(':') {
+        let b_tokens: Vec<&str> = before_colon.split_whitespace().collect();
+        if let Some(&first) = b_tokens.first() {
+            if is_ink_point_token(first) {
+                let at = parse_point(first)?;
+                let (mut style, _rad, drawing_id) = parse_shape_modifiers(&b_tokens[1..]);
+                if let Some(st) = &mut style {
+                    if st.text_color.is_none() && st.stroke.is_some() {
+                        st.text_color = st.stroke.take();
+                    }
+                }
+                let text = unescape_text_arg(after_colon.trim());
+                return Ok((at, text, style, drawing_id));
+            }
+        }
+    }
+    let mut parts = r.splitn(2, char::is_whitespace);
+    let at = parse_point(parts.next().unwrap_or(""))?;
+    let text = unescape_text_arg(parts.next().unwrap_or("").trim());
+    Ok((at, text, None, None))
+}
+
+/// Supports `canvas <canvas_id> <open|close|clear|focus> [origin X,Y] [size W,H] [title]`.
+fn parse_canvas_command(rest: &str) -> Result<CommandPayload> {
+    let tokens: Vec<&str> = rest.split_whitespace().collect();
+    let canvas_id = tokens.first().copied().unwrap_or("default").to_string();
+    let action = tokens.get(1).copied().unwrap_or("open").to_string();
+    let mut origin: Option<Point> = None;
+    let mut size: Option<Point> = None;
+    let mut title_parts: Vec<&str> = Vec::new();
+
+    let mut i = 2usize;
+    while i < tokens.len() {
+        match tokens[i].to_ascii_lowercase().as_str() {
+            "origin" if i + 1 < tokens.len() && is_ink_point_token(tokens[i + 1]) => {
+                origin = Some(parse_point(tokens[i + 1])?);
+                i += 2;
+            }
+            "size" if i + 1 < tokens.len() && is_ink_point_token(tokens[i + 1]) => {
+                size = Some(parse_point(tokens[i + 1])?);
+                i += 2;
+            }
+            _ => {
+                title_parts.push(tokens[i]);
+                i += 1;
+            }
+        }
+    }
+    let title = if title_parts.is_empty() {
+        None
+    } else {
+        Some(unescape_text_arg(&title_parts.join(" ")))
+    };
+
+    Ok(CommandPayload::Canvas {
+        canvas_id,
+        action,
+        title,
+        origin,
+        size,
+    })
+}
+
+fn unescape_text_arg(s: &str) -> String {
+    if s.len() >= 2 && s.starts_with('"') && s.ends_with('"') {
+        if let Ok(decoded) = serde_json::from_str::<String>(s) {
+            return decoded;
+        }
+    }
+    s.to_string()
+}

@@ -1,0 +1,10 @@
+/target
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+*.crt
+*.log
+/logs/
+.DS_Store

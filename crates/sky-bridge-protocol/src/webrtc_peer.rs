@@ -1,0 +1,1352 @@
+use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
+use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex as StdMutex, OnceLock};
+use std::time::Duration;
+
+use anyhow::{anyhow, bail, Context, Result};
+use bytes::Bytes;
+use tokio::sync::{Mutex, Notify, oneshot};
+use tracing::{debug, info, trace, warn};
+use uuid::Uuid;
+use webrtc::api::interceptor_registry::register_default_interceptors;
+use webrtc::api::media_engine::{MIME_TYPE_H264, MIME_TYPE_OPUS, MediaEngine};
+use webrtc::api::setting_engine::SettingEngine;
+use webrtc::api::APIBuilder;
+use webrtc::data_channel::data_channel_init::RTCDataChannelInit;
+use webrtc::data_channel::data_channel_message::DataChannelMessage;
+use webrtc::data_channel::RTCDataChannel;
+use webrtc::ice::udp_mux::{UDPMuxDefault, UDPMuxParams};
+use webrtc::ice::udp_network::UDPNetwork;
+use webrtc::ice_transport::ice_server::RTCIceServer;
+use webrtc::interceptor::registry::Registry;
+use webrtc::media::Sample;
+use webrtc::peer_connection::configuration::RTCConfiguration;
+use webrtc::peer_connection::peer_connection_state::RTCPeerConnectionState;
+use webrtc::peer_connection::sdp::session_description::RTCSessionDescription;
+use webrtc::peer_connection::RTCPeerConnection;
+use webrtc::rtp_transceiver::rtp_codec::{
+    RTCRtpCodecCapability, RTCRtpCodecParameters, RTPCodecType,
+};
+use webrtc::rtp_transceiver::RTCPFeedback;
+use webrtc::rtcp::payload_feedbacks::picture_loss_indication::PictureLossIndication;
+use webrtc::track::track_local::track_local_static_sample::TrackLocalStaticSample;
+use webrtc::track::track_local::TrackLocal;
+use webrtc::track::track_remote::TrackRemote;
+
+use crate::audio_codec::{
+    Mono24kToStereo48kResampler, OPUS_20MS_FRAMES_48K, OpusStereo48kDecoder, OpusStereo48kEncoder,
+    Stereo48kToMono16kChunker,
+};
+use crate::events::{
+    BootstrapAnswerSessionWire, BootstrapSessionOffer, ClientEvent, ClientWireEvent,
+    CommandBatchOutcome, CommandPayload, CommandResultItem, CommandUpdate, FrameTelemetryMetrics,
+    FrameTokenTotals, MAX_DATACHANNEL_EVENT_BYTES, ServerErrorBody, ServerWireEvent,
+    SessionCloseReason, TaskRecord,
+};
+use crate::h264_sei::{DecodedVideoFrame, FrameBuffer, H264AccessUnitDecoder, H264RtpDepacketizer};
+use crate::task_store::TaskStateStore;
+use crate::{GatewayConfig, SessionHandle, SkyBridgeAgentBackend, SkyBridgeSessionHandler};
+
+pub(crate) struct PendingBatchWaiter {
+    pub(crate) expected_ids: Vec<String>,
+    pub(crate) collected_results: Vec<CommandResultItem>,
+    pub(crate) tx: oneshot::Sender<CommandBatchOutcome>,
+}
+
+pub(crate) struct SessionInner {
+    pub(crate) session_id: String,
+    pub(crate) frames: FrameBuffer,
+    pub(crate) dc: Arc<RTCDataChannel>,
+    pub(crate) dc_open: AtomicBool,
+    pub(crate) dc_open_notify: Notify,
+    pub(crate) dc_send_lock: Mutex<()>,
+    pub(crate) next_batch_seq: AtomicU64,
+    pub(crate) pending_batches: Mutex<HashMap<u64, PendingBatchWaiter>>,
+    pub(crate) in_flight_begins: Mutex<BTreeSet<String>>,
+    pub(crate) last_held_modifiers: Mutex<Vec<String>>,
+    pub(crate) tasks: Mutex<TaskStateStore>,
+    pub(crate) tts_pcm48k_stereo: Arc<StdMutex<VecDeque<i16>>>,
+    pub(crate) tts_resampler: StdMutex<Mono24kToStereo48kResampler>,
+    pub(crate) pc: Arc<RTCPeerConnection>,
+    pub(crate) remote_video_ssrc: AtomicU32,
+    pub(crate) closed: AtomicBool,
+}
+
+impl SessionInner {
+    pub(crate) async fn wait_dc_open(&self) -> Result<()> {
+        if self.dc_open.load(Ordering::Acquire) {
+            return Ok(());
+        }
+        tokio::time::timeout(Duration::from_secs(15), async {
+            while !self.dc_open.load(Ordering::Acquire) {
+                if self.closed.load(Ordering::Acquire) {
+                    bail!("WebRTC session closed before DataChannel id=0 opened");
+                }
+                self.dc_open_notify.notified().await;
+            }
+            Ok(())
+        })
+        .await
+        .map_err(|_| anyhow!("timed out waiting for skydive-events DataChannel id=0 to open"))?
+    }
+
+    pub(crate) async fn send_wire_event(&self, event: &ServerWireEvent) -> Result<()> {
+        self.wait_dc_open().await?;
+        let json = serde_json::to_string(event)?;
+        if json.len() > MAX_DATACHANNEL_EVENT_BYTES {
+            bail!(
+                "ServerWireEvent exceeds 64 KiB DataChannel cap ({} bytes)",
+                json.len()
+            );
+        }
+        let _guard = self.dc_send_lock.lock().await;
+        dump_datachannel_wire(&self.session_id, "server_to_client", &json);
+        self.dc
+            .send_text(json)
+            .await
+            .map_err(|e| anyhow!("RTCDataChannel::send_text failed: {e}"))?;
+        Ok(())
+    }
+
+    pub(crate) async fn send_wire_event_already_open(&self, event: &ServerWireEvent) -> Result<()> {
+        let json = serde_json::to_string(event)?;
+        if json.len() > MAX_DATACHANNEL_EVENT_BYTES {
+            bail!(
+                "ServerWireEvent exceeds 64 KiB DataChannel cap ({} bytes)",
+                json.len()
+            );
+        }
+        let _guard = self.dc_send_lock.lock().await;
+        dump_datachannel_wire(&self.session_id, "server_to_client", &json);
+        self.dc
+            .send_text(json)
+            .await
+            .map_err(|e| anyhow!("RTCDataChannel::send_text failed: {e}"))?;
+        Ok(())
+    }
+
+    pub(crate) async fn send_command_updates(
+        &self,
+        updates: Vec<CommandUpdate>,
+        wait_for_results: bool,
+    ) -> Result<(u64, Option<oneshot::Receiver<CommandBatchOutcome>>)> {
+        if updates.is_empty() {
+            bail!("computer.commands updates array must not be empty");
+        }
+        self.wait_dc_open().await?;
+
+        let expected_ids: Vec<String> = updates
+            .iter()
+            .filter(|u| u.is_terminal())
+            .map(|u| u.command_id().to_string())
+            .collect();
+        let has_terminal = !expected_ids.is_empty();
+        {
+            let mut begins = self.in_flight_begins.lock().await;
+            for u in &updates {
+                match u {
+                    CommandUpdate::Begin { command_id, .. } => {
+                        begins.insert(command_id.clone());
+                    }
+                    CommandUpdate::Ready { command_id, .. }
+                    | CommandUpdate::Cancelled { command_id, .. } => {
+                        begins.remove(command_id);
+                    }
+                    CommandUpdate::Delta { .. } => {}
+                }
+            }
+        }
+
+        // Hold `dc_send_lock` across `batch_seq` allocation AND `dc.send_text` so packets
+        // ALWAYS hit SCTP stream 0 in strictly consecutive 1-indexed order (1, 2, 3, ...).
+        let _guard = self.dc_send_lock.lock().await;
+        let batch_seq = self.next_batch_seq.fetch_add(1, Ordering::SeqCst);
+
+        let rx = if has_terminal && wait_for_results {
+            let (tx, rx) = oneshot::channel();
+            self.pending_batches.lock().await.insert(
+                batch_seq,
+                PendingBatchWaiter {
+                    expected_ids,
+                    collected_results: Vec::new(),
+                    tx,
+                },
+            );
+            Some(rx)
+        } else {
+            None
+        };
+
+        let wire = ServerWireEvent::ComputerCommands { batch_seq, updates };
+        let json = serde_json::to_string(&wire)?;
+        if json.len() > MAX_DATACHANNEL_EVENT_BYTES {
+            if has_terminal && wait_for_results {
+                self.pending_batches.lock().await.remove(&batch_seq);
+            }
+            bail!(
+                "computer.commands batch_seq={batch_seq} exceeds 64 KiB ({} bytes)",
+                json.len()
+            );
+        }
+
+        trace!(
+            session_id = %self.session_id,
+            batch_seq,
+            raw = %json,
+            "Outbound skydive-events computer.commands"
+        );
+        dump_datachannel_wire(&self.session_id, "server_to_client", &json);
+        if let Err(e) = self.dc.send_text(json).await {
+            if has_terminal && wait_for_results {
+                self.pending_batches.lock().await.remove(&batch_seq);
+            }
+            bail!("failed sending computer.commands batch_seq={batch_seq}: {e}");
+        }
+
+        Ok((batch_seq, rx))
+    }
+
+    pub(crate) async fn send_rtcp_pli(&self) {
+        let ssrc = self.remote_video_ssrc.load(Ordering::Acquire);
+        if ssrc != 0 && !self.closed.load(Ordering::Acquire) {
+            let pli = PictureLossIndication {
+                sender_ssrc: 0,
+                media_ssrc: ssrc,
+            };
+            let _ = self.pc.write_rtcp(&[Box::new(pli)]).await;
+        }
+    }
+
+    /// Trigger screen capture (`_inspectorAccess`) + H.264 IDR keyframe on typed-only or static
+    /// `Skydive.app` sessions via both RTCP `PictureLossIndication` (`PLI`) and DataChannel `computer.inspect`.
+    pub(crate) async fn request_screen_inspect(&self) -> Result<()> {
+        self.send_rtcp_pli().await;
+        if self.closed.load(Ordering::Acquire) {
+            return Ok(());
+        }
+        self.wait_dc_open().await?;
+        let update = CommandUpdate::Ready {
+            command_id: format!("cmd_inspect_{}", &Uuid::new_v4().simple().to_string()[..8]),
+            input_video_capture_ntp_ms: None,
+            command: CommandPayload::Inspect {},
+        };
+        let _ = self.send_command_updates(vec![update], false).await?;
+        Ok(())
+    }
+
+    pub(crate) async fn abort_in_flight(&self) -> Result<()> {
+        let unfinished: Vec<String> = {
+            let mut begins = self.in_flight_begins.lock().await;
+            let list: Vec<String> = begins.iter().cloned().collect();
+            begins.clear();
+            list
+        };
+        let need_release = {
+            let mut held = self.last_held_modifiers.lock().await;
+            let non_empty = !held.is_empty();
+            held.clear();
+            non_empty
+        };
+
+        let mut updates = Vec::new();
+        for command_id in unfinished {
+            updates.push(CommandUpdate::Cancelled {
+                command_id,
+                input_video_capture_ntp_ms: None,
+            });
+        }
+        if need_release {
+            updates.push(CommandUpdate::Ready {
+                command_id: format!("cmd_release_{}", &Uuid::new_v4().simple().to_string()[..8]),
+                input_video_capture_ntp_ms: self.frames.latest_unfiltered().map(|f| f.capture_ntp_ms),
+                command: CommandPayload::Release {},
+            });
+        }
+
+        self.pending_batches.lock().await.clear();
+
+        if !updates.is_empty() && self.dc_open.load(Ordering::Acquire) {
+            let _ = self.send_command_updates(updates, false).await;
+        }
+        Ok(())
+    }
+
+    pub(crate) async fn upsert_task(
+        &self,
+        task: TaskRecord,
+        origin_event_id: Option<String>,
+    ) -> Result<u64> {
+        let (rev, events) = {
+            let mut store = self.tasks.lock().await;
+            store.upsert_task(task, origin_event_id)?
+        };
+        for ev in &events {
+            self.send_wire_event(ev).await?;
+        }
+        Ok(rev)
+    }
+
+    pub(crate) async fn finish_task(
+        &self,
+        task_id: u64,
+        origin_event_id: Option<String>,
+    ) -> Result<Option<u64>> {
+        let maybe = {
+            let mut store = self.tasks.lock().await;
+            store.finish_task(task_id, origin_event_id)?
+        };
+        if let Some((rev, events)) = maybe {
+            for ev in &events {
+                self.send_wire_event(ev).await?;
+            }
+            Ok(Some(rev))
+        } else {
+            Ok(None)
+        }
+    }
+
+    pub(crate) async fn delete_task(
+        &self,
+        task_id: u64,
+        origin_event_id: Option<String>,
+    ) -> Result<Option<u64>> {
+        let maybe = {
+            let mut store = self.tasks.lock().await;
+            store.delete_task(task_id, origin_event_id)?
+        };
+        if let Some((rev, events)) = maybe {
+            for ev in &events {
+                self.send_wire_event(ev).await?;
+            }
+            Ok(Some(rev))
+        } else {
+            Ok(None)
+        }
+    }
+
+    pub(crate) async fn upsert_file(
+        &self,
+        file: crate::events::TaskStateFile,
+        origin_event_id: Option<String>,
+    ) -> Result<u64> {
+        let (rev, events) = {
+            let mut store = self.tasks.lock().await;
+            store.upsert_file(file, origin_event_id)?
+        };
+        for ev in &events {
+            self.send_wire_event(ev).await?;
+        }
+        Ok(rev)
+    }
+
+    pub(crate) async fn upsert_markdown_note(
+        &self,
+        file_id: String,
+        owner_task_id: Option<u64>,
+        markdown: &str,
+        origin_event_id: Option<String>,
+    ) -> Result<u64> {
+        let (rev, events) = {
+            let mut store = self.tasks.lock().await;
+            store.upsert_markdown_note(file_id, owner_task_id, markdown, origin_event_id)?
+        };
+        for ev in &events {
+            self.send_wire_event(ev).await?;
+        }
+        Ok(rev)
+    }
+
+    pub(crate) async fn delete_file(
+        &self,
+        file_id: &str,
+        origin_event_id: Option<String>,
+    ) -> Result<Option<u64>> {
+        let maybe = {
+            let mut store = self.tasks.lock().await;
+            store.delete_file(file_id, origin_event_id)?
+        };
+        if let Some((rev, events)) = maybe {
+            for ev in &events {
+                self.send_wire_event(ev).await?;
+            }
+            Ok(Some(rev))
+        } else {
+            Ok(None)
+        }
+    }
+
+    pub(crate) async fn upsert_item(
+        &self,
+        item: serde_json::Value,
+        origin_event_id: Option<String>,
+    ) -> Result<u64> {
+        let (rev, events) = {
+            let mut store = self.tasks.lock().await;
+            store.upsert_item(item, origin_event_id)?
+        };
+        for ev in &events {
+            self.send_wire_event(ev).await?;
+        }
+        Ok(rev)
+    }
+
+    pub(crate) async fn delete_item(
+        &self,
+        item_id: &str,
+        origin_event_id: Option<String>,
+    ) -> Result<Option<u64>> {
+        let maybe = {
+            let mut store = self.tasks.lock().await;
+            store.delete_item(item_id, origin_event_id)?
+        };
+        if let Some((rev, events)) = maybe {
+            for ev in &events {
+                self.send_wire_event(ev).await?;
+            }
+            Ok(Some(rev))
+        } else {
+            Ok(None)
+        }
+    }
+
+    pub(crate) async fn send_telemetry(
+        &self,
+        frame_id: u64,
+        capture_ntp_ms: i64,
+        service: BTreeMap<String, f64>,
+        engine: BTreeMap<String, f64>,
+        input_tokens: Option<u64>,
+        output_tokens: Option<u64>,
+    ) -> Result<()> {
+        let totals = match (input_tokens, output_tokens) {
+            (Some(i), Some(o)) => Some(FrameTokenTotals {
+                input_tokens: i,
+                output_tokens: o,
+            }),
+            _ => None,
+        };
+        self.send_wire_event(&ServerWireEvent::TelemetryFrame {
+            event_id: Some(Uuid::new_v4().to_string()),
+            frame_id,
+            input_video_capture_ntp_ms: capture_ntp_ms,
+            metrics: FrameTelemetryMetrics { service, engine },
+            frame_token_totals: totals,
+        })
+        .await
+    }
+
+    pub(crate) async fn send_error(
+        &self,
+        message: &str,
+        code: Option<&str>,
+        client_event_id: Option<&str>,
+    ) -> Result<()> {
+        self.send_wire_event(&ServerWireEvent::Error {
+            error: ServerErrorBody {
+                message: message.to_string(),
+                code: code.map(str::to_string),
+                error_type: Some("server_error".to_string()),
+                client_event_id: client_event_id.map(str::to_string),
+            },
+        })
+        .await
+    }
+}
+
+/// Normalize SDP line endings to CRLF (`\r\n`) as required by WebRTC clients (`"\r\na=candidate:"`).
+pub fn ensure_crlf_sdp(sdp: &str) -> String {
+    let mut out = String::with_capacity(sdp.len() + 64);
+    for line in sdp.lines() {
+        let clean = line.trim_end_matches('\r');
+        if !clean.is_empty() {
+            out.push_str(clean);
+            out.push_str("\r\n");
+        }
+    }
+    out
+}
+
+pub fn build_webrtc_api() -> Result<webrtc::api::API> {
+    build_webrtc_api_for_offer_with_mode("", false, None)
+}
+
+pub fn build_webrtc_api_for_offer(offer_sdp: &str) -> Result<webrtc::api::API> {
+    build_webrtc_api_for_offer_with_mode(offer_sdp, false, None)
+}
+
+async fn get_or_bind_loopback_udp_mux(port: u16) -> Result<Arc<UDPMuxDefault>> {
+    static MUX_REGISTRY: OnceLock<tokio::sync::Mutex<HashMap<u16, Arc<UDPMuxDefault>>>> =
+        OnceLock::new();
+    let registry = MUX_REGISTRY.get_or_init(|| tokio::sync::Mutex::new(HashMap::new()));
+    let mut guard = registry.lock().await;
+    if let Some(existing) = guard.get(&port) {
+        return Ok(Arc::clone(existing));
+    }
+    let addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), port);
+    let sock = tokio::net::UdpSocket::bind(addr)
+        .await
+        .with_context(|| format!("failed binding WebRTC loopback UDP mux on {addr}"))?;
+    let mux = UDPMuxDefault::new(UDPMuxParams::new(sock));
+    info!(%addr, "bound fixed WebRTC loopback UDP mux socket");
+    guard.insert(port, Arc::clone(&mux));
+    Ok(mux)
+}
+
+/// Build a `webrtc::api::API` restricted strictly to `audio/opus` (48 kHz/2) and `video/H264` (90000 Hz)
+/// so clients requiring Opus + H.264 never negotiate VP8/VP9,
+/// while enabling `127.0.0.1` loopback ICE candidates, filtering out un-scoped IPv6 link-local `fe80::` addresses,
+/// and extending ICE `Checking` lifetime to 1 hour on pre-warmed `WebRTCReservation` (`instant_connect = true`).
+pub fn build_webrtc_api_for_offer_with_mode(
+    offer_sdp: &str,
+    is_reservation: bool,
+    udp_mux: Option<Arc<UDPMuxDefault>>,
+) -> Result<webrtc::api::API> {
+    let mut m = MediaEngine::default();
+
+    let mut rtpmaps: Vec<(u8, String)> = Vec::new();
+    let mut fmtps: HashMap<u8, String> = HashMap::new();
+    for raw_line in offer_sdp.lines() {
+        let line = raw_line.trim();
+        if let Some(rest) = line.strip_prefix("a=rtpmap:") {
+            if let Some((pt_str, codec_str)) = rest.split_once(' ') {
+                if let Ok(pt) = pt_str.trim().parse::<u8>() {
+                    rtpmaps.push((pt, codec_str.trim().to_string()));
+                }
+            }
+        } else if let Some(rest) = line.strip_prefix("a=fmtp:") {
+            if let Some((pt_str, fmtp_str)) = rest.split_once(' ') {
+                if let Ok(pt) = pt_str.trim().parse::<u8>() {
+                    fmtps.insert(pt, fmtp_str.trim().to_string());
+                }
+            }
+        }
+    }
+
+    let mut used_audio_pts = BTreeSet::new();
+    for (pt, codec) in &rtpmaps {
+        if codec.to_ascii_lowercase().starts_with("opus/48000") {
+            let fmtp = fmtps
+                .get(pt)
+                .cloned()
+                .unwrap_or_else(|| "minptime=10;useinbandfec=1".to_string());
+            m.register_codec(
+                RTCRtpCodecParameters {
+                    capability: RTCRtpCodecCapability {
+                        mime_type: MIME_TYPE_OPUS.to_owned(),
+                        clock_rate: 48_000,
+                        channels: 2,
+                        sdp_fmtp_line: fmtp,
+                        rtcp_feedback: Vec::new(),
+                    },
+                    payload_type: *pt,
+                    ..Default::default()
+                },
+                RTPCodecType::Audio,
+            )?;
+            used_audio_pts.insert(*pt);
+        }
+    }
+    if !used_audio_pts.contains(&111) {
+        m.register_codec(
+            RTCRtpCodecParameters {
+                capability: RTCRtpCodecCapability {
+                    mime_type: MIME_TYPE_OPUS.to_owned(),
+                    clock_rate: 48_000,
+                    channels: 2,
+                    sdp_fmtp_line: "minptime=10;useinbandfec=1".to_owned(),
+                    rtcp_feedback: Vec::new(),
+                },
+                payload_type: 111,
+                ..Default::default()
+            },
+            RTPCodecType::Audio,
+        )?;
+    }
+
+    let video_rtcp_feedback = vec![
+        RTCPFeedback {
+            typ: "goog-remb".to_owned(),
+            parameter: String::new(),
+        },
+        RTCPFeedback {
+            typ: "ccm".to_owned(),
+            parameter: "fir".to_owned(),
+        },
+        RTCPFeedback {
+            typ: "nack".to_owned(),
+            parameter: String::new(),
+        },
+        RTCPFeedback {
+            typ: "nack".to_owned(),
+            parameter: "pli".to_owned(),
+        },
+    ];
+
+    let mut used_video_pts = BTreeSet::new();
+    for (pt, codec) in &rtpmaps {
+        if codec.to_ascii_lowercase().starts_with("h264/90000") {
+            let fmtp = fmtps.get(pt).cloned().unwrap_or_else(|| {
+                "level-asymmetry-allowed=1;packetization-mode=1;profile-level-id=42e01f".to_string()
+            });
+            m.register_codec(
+                RTCRtpCodecParameters {
+                    capability: RTCRtpCodecCapability {
+                        mime_type: MIME_TYPE_H264.to_owned(),
+                        clock_rate: 90_000,
+                        channels: 0,
+                        sdp_fmtp_line: fmtp,
+                        rtcp_feedback: video_rtcp_feedback.clone(),
+                    },
+                    payload_type: *pt,
+                    ..Default::default()
+                },
+                RTPCodecType::Video,
+            )?;
+            used_video_pts.insert(*pt);
+        }
+    }
+
+    for (pt, fmtp) in [
+        (
+            102u8,
+            "level-asymmetry-allowed=1;packetization-mode=1;profile-level-id=42001f",
+        ),
+        (
+            125u8,
+            "level-asymmetry-allowed=1;packetization-mode=1;profile-level-id=42e01f",
+        ),
+        (
+            108u8,
+            "level-asymmetry-allowed=1;packetization-mode=0;profile-level-id=42e01f",
+        ),
+        (
+            127u8,
+            "level-asymmetry-allowed=1;packetization-mode=0;profile-level-id=42001f",
+        ),
+        (
+            123u8,
+            "level-asymmetry-allowed=1;packetization-mode=1;profile-level-id=640032",
+        ),
+        (
+            114u8,
+            "level-asymmetry-allowed=1;packetization-mode=1;profile-level-id=640c1f",
+        ),
+    ] {
+        if !used_video_pts.contains(&pt) {
+            m.register_codec(
+                RTCRtpCodecParameters {
+                    capability: RTCRtpCodecCapability {
+                        mime_type: MIME_TYPE_H264.to_owned(),
+                        clock_rate: 90_000,
+                        channels: 0,
+                        sdp_fmtp_line: fmtp.to_owned(),
+                        rtcp_feedback: video_rtcp_feedback.clone(),
+                    },
+                    payload_type: pt,
+                    ..Default::default()
+                },
+                RTPCodecType::Video,
+            )?;
+        }
+    }
+
+    let mut registry = Registry::new();
+    registry = register_default_interceptors(registry, &mut m)?;
+
+    let mut setting_engine = SettingEngine::default();
+    setting_engine.set_include_loopback_candidate(true);
+    if let Some(mux) = udp_mux {
+        setting_engine.set_udp_network(UDPNetwork::Muxed(mux));
+        // Restrict gathered host candidates to 127.0.0.1 so SSH-tunneled clients connect straight to the loopback mux port.
+        setting_engine.set_ip_filter(Box::new(|ip| ip == IpAddr::V4(Ipv4Addr::LOCALHOST)));
+    } else {
+        setting_engine.set_ip_filter(Box::new(|ip| match ip {
+            std::net::IpAddr::V6(v6) => (v6.segments()[0] & 0xffc0) != 0xfe80,
+            std::net::IpAddr::V4(_) => true,
+        }));
+    }
+    let failed_timeout = if is_reservation {
+        Duration::from_secs(3600)
+    } else {
+        Duration::from_secs(120)
+    };
+    setting_engine.set_ice_timeouts(
+        Some(Duration::from_secs(10)),
+        Some(failed_timeout),
+        Some(Duration::from_secs(2)),
+    );
+
+    Ok(APIBuilder::new()
+        .with_media_engine(m)
+        .with_interceptor_registry(registry)
+        .with_setting_engine(setting_engine)
+        .build())
+}
+
+/// Accept a `SkydiveAppBootstrap` WebRTC SDP offer, spawn all media/DataChannel workers,
+/// wait for local ICE candidate gathering to finish inline, and return `(session_id, crlf_answer_sdp)`.
+pub async fn accept_webrtc_session(
+    offer_sdp: String,
+    offer_meta: BootstrapSessionOffer,
+    config: &GatewayConfig,
+    backend: Arc<dyn SkyBridgeAgentBackend>,
+) -> Result<(String, String)> {
+    let udp_mux = match config.udp_mux_port {
+        Some(port) => Some(get_or_bind_loopback_udp_mux(port).await?),
+        None => None,
+    };
+    let api = build_webrtc_api_for_offer_with_mode(&offer_sdp, offer_meta.instant_connect, udp_mux)?;
+
+    let ice_servers = if config.ice_urls.is_empty() {
+        Vec::new()
+    } else {
+        vec![RTCIceServer {
+            urls: config.ice_urls.clone(),
+            ..Default::default()
+        }]
+    };
+
+    let pc = Arc::new(
+        api.new_peer_connection(RTCConfiguration {
+            ice_servers,
+            ..Default::default()
+        })
+        .await?,
+    );
+
+    // 1. Pre-negotiated DataChannel `"skydive-events"` (`negotiated = true, id = 0, ordered = true`).
+    let dc = pc
+        .create_data_channel(
+            "skydive-events",
+            Some(RTCDataChannelInit {
+                ordered: Some(true),
+                negotiated: Some(0),
+                ..Default::default()
+            }),
+        )
+        .await?;
+
+    // 2. Outbound 48 kHz stereo Opus track (`sendrecv`) added BEFORE `set_remote_description`.
+    let audio_track = Arc::new(TrackLocalStaticSample::new(
+        RTCRtpCodecCapability {
+            mime_type: MIME_TYPE_OPUS.to_owned(),
+            clock_rate: 48_000,
+            channels: 2,
+            sdp_fmtp_line: "minptime=10;useinbandfec=1".to_owned(),
+            rtcp_feedback: Vec::new(),
+        },
+        "sky-bridge-voice".to_owned(),
+        "sky-bridge-server".to_owned(),
+    ));
+    let rtp_sender = pc
+        .add_track(Arc::clone(&audio_track) as Arc<dyn TrackLocal + Send + Sync>)
+        .await?;
+
+    // Drain incoming RTCP packets on the audio sender so WebRTC internal buffers never stall.
+    tokio::spawn(async move {
+        let mut rtcp_buf = vec![0u8; 1500];
+        while rtp_sender.read(&mut rtcp_buf).await.is_ok() {}
+    });
+
+    let session_id = format!("sess_{}", &Uuid::new_v4().simple().to_string()[..16]);
+    // Protocol state-echo rules:
+    // - Echo `Some(revision)` iff Offer requested `state_snapshot` or `state_checkpoint`; omit (`None`) otherwise!
+    // - Echo `history` verbatim iff Offer requested `history`; omit (`None`) otherwise!
+    let requested_state_revision: Option<u64> = offer_meta
+        .state_snapshot
+        .as_ref()
+        .map(|s| s.revision)
+        .or_else(|| offer_meta.state_checkpoint.as_ref().map(|c| c.revision));
+    let requested_history = offer_meta.history.clone();
+    let task_store = TaskStateStore::new_with_checkpoint(
+        offer_meta.state_snapshot.as_ref(),
+        offer_meta.state_checkpoint.as_ref().map(|c| c.revision),
+    );
+
+    let tts_queue = Arc::new(StdMutex::new(VecDeque::<i16>::with_capacity(48_000 * 4)));
+    let inner = Arc::new(SessionInner {
+        session_id: session_id.clone(),
+        frames: FrameBuffer::new(),
+        dc: Arc::clone(&dc),
+        dc_open: AtomicBool::new(false),
+        dc_open_notify: Notify::new(),
+        dc_send_lock: Mutex::new(()),
+        next_batch_seq: AtomicU64::new(1), // 1-indexed
+        pending_batches: Mutex::new(HashMap::new()),
+        in_flight_begins: Mutex::new(BTreeSet::new()),
+        last_held_modifiers: Mutex::new(Vec::new()),
+        tasks: Mutex::new(task_store),
+        tts_pcm48k_stereo: Arc::clone(&tts_queue),
+        tts_resampler: StdMutex::new(Mono24kToStereo48kResampler::new()),
+        pc: Arc::clone(&pc),
+        remote_video_ssrc: AtomicU32::new(0),
+        closed: AtomicBool::new(false),
+    });
+
+    let handle = SessionHandle {
+        inner: Arc::clone(&inner),
+    };
+
+    let handler = backend
+        .on_session_started(session_id.clone(), offer_meta, handle.clone())
+        .await?;
+
+    // 3. Spawn 20 ms outbound Opus audio pacer (emits silence when TTS queue is empty).
+    spawn_outbound_opus_pacer(Arc::clone(&inner), audio_track);
+
+    // 4. Register remote RTP track handlers (`audio/opus` & `video/H264`).
+    {
+        let inner_tracks = Arc::clone(&inner);
+        let handler_tracks = Arc::clone(&handler);
+        pc.on_track(Box::new(move |track, _receiver, _transceiver| {
+            let inner_t = Arc::clone(&inner_tracks);
+            let handler_t = Arc::clone(&handler_tracks);
+            Box::pin(async move {
+                let mime = track.codec().capability.mime_type.clone();
+                debug!(session_id = %inner_t.session_id, mime = %mime, "Remote WebRTC RTP track started");
+                if mime.eq_ignore_ascii_case(MIME_TYPE_OPUS) {
+                    tokio::spawn(run_inbound_opus_worker(track, inner_t, handler_t));
+                } else if mime.eq_ignore_ascii_case(MIME_TYPE_H264) {
+                    inner_t
+                        .remote_video_ssrc
+                        .store(track.ssrc(), Ordering::Release);
+                    inner_t.send_rtcp_pli().await;
+                    tokio::spawn(run_inbound_h264_worker(track, inner_t, handler_t));
+                }
+            })
+        }));
+    }
+
+    // 5. Register PeerConnection state monitor for clean `on_closed` notification.
+    {
+        let inner_state = Arc::clone(&inner);
+        let handler_state = Arc::clone(&handler);
+        pc.on_peer_connection_state_change(Box::new(move |state: RTCPeerConnectionState| {
+            let inner_s = Arc::clone(&inner_state);
+            let handler_s = Arc::clone(&handler_state);
+            Box::pin(async move {
+                info!(session_id = %inner_s.session_id, ?state, "WebRTC PeerConnection state changed");
+                if matches!(
+                    state,
+                    RTCPeerConnectionState::Closed
+                        | RTCPeerConnectionState::Failed
+                        | RTCPeerConnectionState::Disconnected
+                ) {
+                    if !inner_s.closed.swap(true, Ordering::AcqRel) {
+                        inner_s.dc_open_notify.notify_waiters();
+                        let _ = inner_s.pc.close().await;
+                        let _ = handler_s.on_closed(format!("{state:?}")).await;
+                    }
+                }
+            })
+        }));
+    }
+
+    // 6. Register DataChannel `id=0` `on_open` -> immediate `session.created` + `ClientEvent::SessionReady`.
+    {
+        let inner_open = Arc::clone(&inner);
+        let handler_open = Arc::clone(&handler);
+        let sid = session_id.clone();
+        dc.on_open(Box::new(move || {
+            let inner_o = Arc::clone(&inner_open);
+            let handler_o = Arc::clone(&handler_open);
+            let sid_o = sid.clone();
+            let history_o = requested_history.clone();
+            Box::pin(async move {
+                let window_index = history_o.as_ref().map(|_| 0);
+                let created = ServerWireEvent::SessionCreated {
+                    session: BootstrapAnswerSessionWire {
+                        id: sid_o,
+                        state_revision: requested_state_revision,
+                        history: history_o,
+                        window_index,
+                    },
+                };
+                if let Err(e) = inner_o.send_wire_event_already_open(&created).await {
+                    warn!(session_id = %inner_o.session_id, error = %e, "Failed sending session.created");
+                    return;
+                }
+                info!(
+                    session_id = %inner_o.session_id,
+                    ?requested_state_revision,
+                    "DataChannel dcid=0 opened; sent session.created"
+                );
+                inner_o.dc_open.store(true, Ordering::Release);
+                inner_o.dc_open_notify.notify_waiters();
+                if let Err(e) = handler_o.on_event(ClientEvent::SessionReady).await {
+                    warn!(session_id = %inner_o.session_id, error = %e, "on_event(SessionReady) error");
+                }
+            })
+        }));
+    }
+
+    // 7. Register DataChannel `id=0` `on_message` -> parse all 9 ClientWireEvents.
+    {
+        let inner_msg = Arc::clone(&inner);
+        let handler_msg = Arc::clone(&handler);
+        dc.on_message(Box::new(move |msg: DataChannelMessage| {
+            let inner_m = Arc::clone(&inner_msg);
+            let handler_m = Arc::clone(&handler_msg);
+            Box::pin(async move {
+                if let Err(e) = handle_datachannel_message(&inner_m, &handler_m, msg).await {
+                    warn!(session_id = %inner_m.session_id, error = %e, "Error handling client DataChannel event");
+                }
+            })
+        }));
+    }
+
+    // 7b. Register DataChannel `id=0` `on_close` so clean client disconnect triggers `on_closed`
+    // immediately without waiting for ICE consent timeout (releases active backend sessions promptly).
+    {
+        let inner_close = Arc::clone(&inner);
+        let handler_close = Arc::clone(&handler);
+        dc.on_close(Box::new(move || {
+            let inner_c = Arc::clone(&inner_close);
+            let handler_c = Arc::clone(&handler_close);
+            Box::pin(async move {
+                if !inner_c.closed.swap(true, Ordering::AcqRel) {
+                    inner_c.dc_open_notify.notify_waiters();
+                    let _ = inner_c.pc.close().await;
+                    let _ = handler_c.on_closed("datachannel_closed".to_owned()).await;
+                }
+            })
+        }));
+    }
+
+    // 8. Apply client SDP Offer, create SDP Answer, and await full inline ICE candidate gathering.
+    let remote_offer = RTCSessionDescription::offer(offer_sdp)?;
+    pc.set_remote_description(remote_offer).await?;
+
+    let answer = pc.create_answer(None).await?;
+    let mut gather_complete = pc.gathering_complete_promise().await;
+    pc.set_local_description(answer).await?;
+    let _ = tokio::time::timeout(Duration::from_secs(5), gather_complete.recv()).await;
+
+    let local_desc = pc
+        .local_description()
+        .await
+        .ok_or_else(|| anyhow!("missing local SDP description after set_local_description"))?;
+    let answer_sdp = ensure_crlf_sdp(&local_desc.sdp);
+
+    if !answer_sdp.contains("\r\na=candidate:") {
+        bail!("generated WebRTC Answer SDP did not contain inline `\\r\\na=candidate:`");
+    }
+
+    Ok((session_id, answer_sdp))
+}
+
+async fn handle_datachannel_message(
+    inner: &Arc<SessionInner>,
+    handler: &Arc<dyn SkyBridgeSessionHandler>,
+    msg: DataChannelMessage,
+) -> Result<()> {
+    if msg.data.len() > MAX_DATACHANNEL_EVENT_BYTES {
+        bail!("client DataChannel frame exceeded 64 KiB ({} B)", msg.data.len());
+    }
+    let text = std::str::from_utf8(&msg.data)?;
+    trace!(session_id = %inner.session_id, raw = %text, "Inbound skydive-events frame");
+    dump_datachannel_wire(&inner.session_id, "client_to_server", text);
+    let wire: ClientWireEvent = serde_json::from_str(text).map_err(|e| {
+        let preview: String = text.chars().take(320).collect();
+        anyhow!("{e} (raw={preview})")
+    })?;
+
+    match wire {
+        ClientWireEvent::InputTextAppend {
+            event_id,
+            text,
+            source,
+            submission_id,
+            state_revision,
+        } => {
+            // Mandatory `input.accepted` receipt with `"delivery": "inference_transport"`.
+            let receipt = ServerWireEvent::InputAccepted {
+                delivery: "inference_transport".to_string(),
+                client_event_id: event_id.clone(),
+                submission_id: submission_id.clone(),
+            };
+            inner.send_wire_event(&receipt).await?;
+
+            handler
+                .on_event(ClientEvent::TextPrompt {
+                    event_id,
+                    text,
+                    source,
+                    submission_id,
+                    state_revision,
+                })
+                .await?;
+        }
+        ClientWireEvent::ComputerCommandResults {
+            event_id,
+            batch_seq,
+            results,
+            held_modifiers,
+        } => {
+            *inner.last_held_modifiers.lock().await = held_modifiers.clone();
+            let mut effective_batch_seq = batch_seq;
+            {
+                let mut pending = inner.pending_batches.lock().await;
+                let matched_seq = if batch_seq != 0 && pending.contains_key(&batch_seq) {
+                    Some(batch_seq)
+                } else {
+                    pending
+                        .iter()
+                        .find(|(_, waiter)| {
+                            results.iter().any(|r| {
+                                waiter
+                                    .expected_ids
+                                    .iter()
+                                    .any(|exp| exp == &r.command_id)
+                            })
+                        })
+                        .map(|(&seq, _)| seq)
+                };
+
+                if let Some(seq) = matched_seq {
+                    effective_batch_seq = seq;
+                    let should_complete = if let Some(waiter) = pending.get_mut(&seq) {
+                        for item in &results {
+                            if let Some(existing) = waiter
+                                .collected_results
+                                .iter_mut()
+                                .find(|r| r.command_id == item.command_id)
+                            {
+                                *existing = item.clone();
+                            } else {
+                                waiter.collected_results.push(item.clone());
+                            }
+                        }
+                        let has_abort_status = waiter.collected_results.iter().any(|r| {
+                            !r.status.is_empty()
+                                && r.status != "succeeded"
+                                && r.status != "completed"
+                                && r.status != "ok"
+                        });
+                        let all_expected_received = waiter.expected_ids.iter().all(|exp| {
+                            waiter
+                                .collected_results
+                                .iter()
+                                .any(|r| &r.command_id == exp)
+                        });
+                        batch_seq != 0 || has_abort_status || all_expected_received
+                    } else {
+                        false
+                    };
+
+                    if should_complete {
+                        if let Some(waiter) = pending.remove(&seq) {
+                            let outcome = CommandBatchOutcome {
+                                event_id: event_id.clone(),
+                                batch_seq: seq,
+                                results: waiter.collected_results,
+                                held_modifiers: held_modifiers.clone(),
+                            };
+                            let _ = waiter.tx.send(outcome);
+                        }
+                    }
+                }
+            }
+            handler
+                .on_event(ClientEvent::CommandResults {
+                    event_id,
+                    batch_seq: effective_batch_seq,
+                    results,
+                    held_modifiers,
+                })
+                .await?;
+        }
+        ClientWireEvent::ComputerInputNack {
+            event_id,
+            held_modifiers,
+            ..
+        } => {
+            *inner.last_held_modifiers.lock().await = held_modifiers.clone();
+            inner.frames.mark_nack_fence();
+            handler
+                .on_event(ClientEvent::InputNack {
+                    event_id,
+                    held_modifiers,
+                })
+                .await?;
+        }
+        ClientWireEvent::AudioClear {} => {
+            handler.on_event(ClientEvent::AudioClear).await?;
+        }
+        ClientWireEvent::ToolResultSubmit {
+            event_id,
+            call_id,
+            output,
+        } => {
+            handler
+                .on_event(ClientEvent::ToolResult {
+                    event_id,
+                    call_id,
+                    output,
+                })
+                .await?;
+        }
+        ClientWireEvent::TelemetryReport { event_id, records } => {
+            handler
+                .on_event(ClientEvent::TelemetryReport { event_id, records })
+                .await?;
+        }
+        ClientWireEvent::Error {
+            event_id,
+            observed_at_ntp_ms,
+            code,
+            command_id,
+            message,
+        } => {
+            warn!(
+                session_id = %inner.session_id,
+                %code,
+                ?command_id,
+                ?message,
+                "Skydive client reported protocol error"
+            );
+            handler
+                .on_event(ClientEvent::PeerError {
+                    event_id,
+                    observed_at_ntp_ms,
+                    code,
+                    command_id,
+                    message,
+                })
+                .await?;
+        }
+        ClientWireEvent::SessionClose { event_id } => {
+            info!(
+                session_id = %inner.session_id,
+                %event_id,
+                "Skydive client sent graceful session.close"
+            );
+            let _ = close_session_inner(inner, SessionCloseReason::ClientClosed).await;
+            let _ = handler.on_closed("client_closed".to_string()).await;
+        }
+        ClientWireEvent::ComputerInspectStarted { event_id } => {
+            debug!(
+                session_id = %inner.session_id,
+                ?event_id,
+                "Skydive client started screen inspection"
+            );
+            inner.send_rtcp_pli().await;
+        }
+        ClientWireEvent::MemoryUpdated {
+            event_id,
+            update_id,
+            revision,
+            outcome,
+        } => {
+            handler
+                .on_event(ClientEvent::MemoryUpdated {
+                    event_id,
+                    update_id,
+                    revision,
+                    outcome,
+                })
+                .await?;
+        }
+        ClientWireEvent::MemoryHistoryPage { .. }
+        | ClientWireEvent::MemoryAttachmentChunk { .. }
+        | ClientWireEvent::MemoryAttachmentUnavailable { .. }
+        | ClientWireEvent::Unknown => {}
+    }
+    Ok(())
+}
+
+fn dump_datachannel_wire(session_id: &str, direction: &str, raw_json: &str) {
+    let Ok(dir) = std::env::var("SKY_BRIDGE_WIRE_CAPTURE_DIR") else {
+        return;
+    };
+    let dir = dir.trim();
+    if dir.is_empty() {
+        return;
+    }
+    let _ = std::fs::create_dir_all(dir);
+    let ts_us = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_micros() as u64)
+        .unwrap_or(0);
+    let parsed = serde_json::from_str::<serde_json::Value>(raw_json)
+        .unwrap_or_else(|_| serde_json::Value::String(raw_json.to_string()));
+    let entry = serde_json::json!({
+        "ts_unix_us": ts_us,
+        "session_id": session_id,
+        "direction": direction,
+        "bytes": raw_json.len(),
+        "event": parsed,
+    });
+    if let Ok(line) = serde_json::to_string(&entry) {
+        use std::io::Write;
+        for fname in [
+            "datachannel_all.jsonl".to_string(),
+            format!("datachannel_{session_id}.jsonl"),
+        ] {
+            if let Ok(mut f) = std::fs::OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(std::path::Path::new(dir).join(fname))
+            {
+                let _ = writeln!(f, "{line}");
+            }
+        }
+    }
+}
+
+fn spawn_outbound_opus_pacer(
+    inner: Arc<SessionInner>,
+    audio_track: Arc<TrackLocalStaticSample>,
+) {
+    tokio::spawn(async move {
+        let Ok(mut encoder) = OpusStereo48kEncoder::new() else {
+            warn!(session_id = %inner.session_id, "Failed initializing OpusStereo48kEncoder");
+            return;
+        };
+        let mut ticker = tokio::time::interval(Duration::from_millis(20));
+        ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        let samples_per_packet = OPUS_20MS_FRAMES_48K * 2; // 1920 interleaved stereo i16s
+        let mut pcm_frame = vec![0i16; samples_per_packet];
+
+        while !inner.closed.load(Ordering::Acquire) {
+            ticker.tick().await;
+            if inner.closed.load(Ordering::Acquire) {
+                break;
+            }
+            {
+                let mut q = inner.tts_pcm48k_stereo.lock().unwrap();
+                for slot in &mut pcm_frame {
+                    *slot = q.pop_front().unwrap_or(0);
+                }
+            }
+            if let Ok(opus_bytes) = encoder.encode(&pcm_frame) {
+                let sample = Sample {
+                    data: Bytes::from(opus_bytes),
+                    duration: Duration::from_millis(20),
+                    ..Default::default()
+                };
+                if audio_track.write_sample(&sample).await.is_err() {
+                    break;
+                }
+            }
+        }
+    });
+}
+
+async fn run_inbound_opus_worker(
+    track: Arc<TrackRemote>,
+    inner: Arc<SessionInner>,
+    handler: Arc<dyn SkyBridgeSessionHandler>,
+) {
+    let Ok(mut decoder) = OpusStereo48kDecoder::new() else {
+        warn!(session_id = %inner.session_id, "Failed initializing OpusStereo48kDecoder");
+        return;
+    };
+    let mut chunker = Stereo48kToMono16kChunker::new();
+
+    while !inner.closed.load(Ordering::Acquire) {
+        let Ok((rtp_pkt, _)) = track.read_rtp().await else {
+            break;
+        };
+        if rtp_pkt.payload.is_empty() {
+            continue;
+        }
+        let chunks = match decoder.decode(&rtp_pkt.payload) {
+            Ok(stereo_48k) => chunker.push_stereo_48k(stereo_48k),
+            Err(e) => {
+                trace!(session_id = %inner.session_id, error = %e, "Opus packet decode skipped");
+                continue;
+            }
+        };
+        for samples in chunks {
+            if let Err(e) = handler
+                .on_event(ClientEvent::AudioPcm16kMono { samples })
+                .await
+            {
+                warn!(session_id = %inner.session_id, error = %e, "on_event(AudioPcm16kMono) error");
+            }
+        }
+    }
+}
+
+async fn run_inbound_h264_worker(
+    track: Arc<TrackRemote>,
+    inner: Arc<SessionInner>,
+    handler: Arc<dyn SkyBridgeSessionHandler>,
+) {
+    let Ok(mut h264_decoder) = H264AccessUnitDecoder::new() else {
+        warn!(session_id = %inner.session_id, "Failed initializing OpenH264 decoder");
+        return;
+    };
+    let mut depacketizer = H264RtpDepacketizer::new();
+    let mut logged_first_frame = false;
+
+    while !inner.closed.load(Ordering::Acquire) {
+        let Ok((rtp_pkt, _)) = track.read_rtp().await else {
+            break;
+        };
+        let access_units = depacketizer.push_rtp(
+            rtp_pkt.header.timestamp,
+            rtp_pkt.header.marker,
+            &rtp_pkt.payload,
+        );
+        for (ts, annexb) in access_units {
+            let decoded: Result<Option<DecodedVideoFrame>> =
+                tokio::task::block_in_place(|| h264_decoder.decode_access_unit(ts, &annexb));
+            match decoded {
+                Ok(Some(frame)) => {
+                    if !logged_first_frame {
+                        logged_first_frame = true;
+                        info!(
+                            session_id = %inner.session_id,
+                            width = frame.width,
+                            height = frame.height,
+                            capture_ntp_ms = frame.capture_ntp_ms,
+                            cursor_present = frame.cursor_present,
+                            cursor_x = frame.cursor_x,
+                            cursor_y = frame.cursor_y,
+                            "First H.264 STIME video frame decoded"
+                        );
+                    }
+                    let arc_frame = Arc::new(frame);
+                    inner.frames.publish(Arc::clone(&arc_frame));
+                    if let Err(e) = handler.on_event(ClientEvent::VideoFrame(arc_frame)).await {
+                        warn!(session_id = %inner.session_id, error = %e, "on_event(VideoFrame) error");
+                    }
+                }
+                Ok(None) => {
+                    if !logged_first_frame {
+                        inner.send_rtcp_pli().await;
+                    }
+                }
+                Err(e) => {
+                    if !logged_first_frame {
+                        inner.send_rtcp_pli().await;
+                    }
+                    trace!(session_id = %inner.session_id, error = %e, "H.264 AU decode skipped");
+                }
+            }
+        }
+    }
+}
+
+pub(crate) async fn close_session_inner(
+    inner: &Arc<SessionInner>,
+    reason: SessionCloseReason,
+) -> Result<()> {
+    if inner.closed.swap(true, Ordering::AcqRel) {
+        return Ok(());
+    }
+    if inner.dc_open.load(Ordering::Acquire) {
+        let _ = inner
+            .send_wire_event_already_open(&ServerWireEvent::SessionClosed {
+                reason,
+                frame_token_totals: None,
+            })
+            .await;
+    }
+    inner.dc_open_notify.notify_waiters();
+    let _ = inner.pc.close().await;
+    Ok(())
+}

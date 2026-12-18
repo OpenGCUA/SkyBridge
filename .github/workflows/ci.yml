@@ -1,0 +1,35 @@
+name: CI
+
+on:
+  push:
+    branches: [main, release]
+  pull_request:
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  test-and-build-macos:
+    name: macOS 14 (arm64) Test & App Build
+    runs-on: macos-14
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install build dependencies (libopus)
+        run: brew install opus
+
+      - name: Install Rust stable toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Cargo dependencies
+        uses: Swatinem/rust-cache@v2
+
+      - name: Run workspace unit & integration tests
+        run: cargo test --workspace
+
+      - name: Verify release build & macOS .app assembly
+        run: |
+          MACOSX_DEPLOYMENT_TARGET=14.0 cargo build --release -p sky-bridge -p omni-deepseek-cascade
+          ./apps/SkyBridgeMenuBar/build_app.sh

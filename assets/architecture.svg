@@ -1,0 +1,234 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 776" width="1200" height="776" role="img" aria-label="SkyBridge Architecture — Bridging Skydive.app to Any Custom Computer-Use Agent Server">
+  <defs>
+    <style>
+      .font { font-family: -apple-system, BlinkMacSystemFont, "SF Pro Text", "Segoe UI", Roboto, Helvetica, Arial, sans-serif; }
+      .mono { font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace; }
+    </style>
+    <linearGradient id="actionGrad" x1="0%" y1="0%" x2="100%" y2="0%">
+      <stop offset="0%" stop-color="#4A9EFF"/>
+      <stop offset="100%" stop-color="#60B2FF"/>
+    </linearGradient>
+    <linearGradient id="bridgeBorder" x1="0%" y1="0%" x2="0%" y2="100%">
+      <stop offset="0%" stop-color="#38BDF8" stop-opacity="0.75"/>
+      <stop offset="100%" stop-color="#6366F1" stop-opacity="0.55"/>
+    </linearGradient>
+    <marker id="arrowBlue" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+      <path d="M 0 1.5 L 9 5 L 0 8.5 z" fill="#60A5FA"/>
+    </marker>
+    <marker id="arrowCyan" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+      <path d="M 0 1.5 L 9 5 L 0 8.5 z" fill="#38BDF8"/>
+    </marker>
+    <marker id="arrowMuted" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="5.5" markerHeight="5.5" orient="auto-start-reverse">
+      <path d="M 0 1.5 L 9 5 L 0 8.5 z" fill="#64748B"/>
+    </marker>
+  </defs>
+
+  <!-- Outer Canvas -->
+  <rect width="1200" height="776" rx="20" fill="#0B0D12"/>
+
+  <!-- ==================== PANEL 1: LIVE STREAM ==================== -->
+  <rect x="24" y="22" width="1152" height="192" rx="16" fill="#13161D" stroke="#232936" stroke-width="1.2"/>
+
+  <text x="48" y="54" class="font" font-size="18.5" font-weight="700" fill="#F8FAFC">Real-Time Computer Use</text>
+  <text x="48" y="75" class="font" font-size="12.5" fill="#94A3B8">Live H.264 video and 48 kHz Opus voice stream continuously while the agent dispatches streaming actions and handles instant barge-in.</text>
+
+  <!-- Pill badge -->
+  <rect x="942" y="34" width="210" height="28" rx="14" fill="#11223E" stroke="#2563EB" stroke-opacity="0.75"/>
+  <circle cx="959" cy="48" r="4" fill="#38BDF8"/>
+  <text x="971" y="52.5" class="mono" font-size="11.5" font-weight="600" fill="#7DD3FC">Continuous WebRTC Stream</text>
+
+  <!-- Lane 1: Live Video -->
+  <rect x="48" y="90" width="124" height="32" rx="7" fill="#1B202B" stroke="#2D3546"/>
+  <text x="110" y="110.5" text-anchor="middle" class="font" font-size="12" font-weight="600" fill="#CBD5E1">Live Video</text>
+  <rect x="186" y="90" width="966" height="32" rx="7" fill="#13294B" stroke="#28559A"/>
+  <g fill="#0D1E38" stroke="#3B82F6" stroke-opacity="0.65" stroke-width="1">
+    <rect x="200" y="95" width="84" height="22" rx="4"/>
+    <rect x="298" y="95" width="84" height="22" rx="4"/>
+    <rect x="396" y="95" width="84" height="22" rx="4"/>
+    <rect x="494" y="95" width="84" height="22" rx="4"/>
+    <rect x="592" y="95" width="84" height="22" rx="4"/>
+    <rect x="690" y="95" width="84" height="22" rx="4"/>
+    <rect x="788" y="95" width="84" height="22" rx="4"/>
+    <rect x="886" y="95" width="84" height="22" rx="4"/>
+    <rect x="984" y="95" width="84" height="22" rx="4"/>
+  </g>
+  <g fill="#60A5FA" fill-opacity="0.75">
+    <path d="M208,113 L224,103 L238,110 L254,101 L276,113 Z"/>
+    <path d="M306,113 L322,103 L336,110 L352,101 L374,113 Z"/>
+    <path d="M404,113 L420,103 L434,110 L450,101 L472,113 Z"/>
+    <path d="M502,113 L518,103 L532,110 L548,101 L570,113 Z"/>
+    <path d="M600,113 L616,103 L630,110 L646,101 L668,113 Z"/>
+    <path d="M698,113 L714,103 L728,110 L744,101 L766,113 Z"/>
+    <path d="M796,113 L812,103 L826,110 L842,101 L864,113 Z"/>
+    <path d="M894,113 L910,103 L924,110 L940,101 L962,113 Z"/>
+    <path d="M992,113 L1008,103 L1022,110 L1038,101 L1060,113 Z"/>
+  </g>
+  <text x="1110" y="110" text-anchor="middle" class="mono" font-size="11" fill="#93C5FD">H.264</text>
+
+  <!-- Lane 2: Live Audio -->
+  <rect x="48" y="130" width="124" height="32" rx="7" fill="#1B202B" stroke="#2D3546"/>
+  <text x="110" y="150.5" text-anchor="middle" class="font" font-size="12" font-weight="600" fill="#CBD5E1">Live Audio</text>
+  <rect x="186" y="130" width="966" height="32" rx="7" fill="#13294B" stroke="#28559A"/>
+  <g stroke="#93C5FD" stroke-width="2" stroke-linecap="round">
+    <line x1="210" y1="143" x2="210" y2="149"/><line x1="222" y1="138" x2="222" y2="154"/><line x1="234" y1="141" x2="234" y2="151"/><line x1="246" y1="136" x2="246" y2="156"/><line x1="258" y1="142" x2="258" y2="150"/>
+    <line x1="274" y1="144" x2="274" y2="148"/><line x1="286" y1="137" x2="286" y2="155"/><line x1="298" y1="140" x2="298" y2="152"/><line x1="310" y1="135" x2="310" y2="157"/><line x1="322" y1="143" x2="322" y2="149"/>
+    <line x1="340" y1="142" x2="340" y2="150"/><line x1="354" y1="138" x2="354" y2="154"/><line x1="366" y1="144" x2="366" y2="148"/><line x1="378" y1="139" x2="378" y2="153"/><line x1="390" y1="136" x2="390" y2="156"/>
+    <line x1="406" y1="141" x2="406" y2="151"/><line x1="418" y1="144" x2="418" y2="148"/><line x1="432" y1="140" x2="432" y2="152"/><line x1="444" y1="135" x2="444" y2="157"/><line x1="456" y1="142" x2="456" y2="150"/>
+    <line x1="474" y1="138" x2="474" y2="154"/><line x1="486" y1="143" x2="486" y2="149"/><line x1="500" y1="137" x2="500" y2="155"/><line x1="512" y1="141" x2="512" y2="151"/><line x1="524" y1="144" x2="524" y2="148"/>
+    <line x1="544" y1="136" x2="544" y2="156"/><line x1="556" y1="140" x2="556" y2="152"/><line x1="568" y1="143" x2="568" y2="149"/><line x1="582" y1="138" x2="582" y2="154"/><line x1="594" y1="135" x2="594" y2="157"/>
+    <line x1="612" y1="142" x2="612" y2="150"/><line x1="624" y1="139" x2="624" y2="153"/><line x1="636" y1="144" x2="636" y2="148"/><line x1="650" y1="137" x2="650" y2="155"/><line x1="662" y1="141" x2="662" y2="151"/>
+    <line x1="680" y1="143" x2="680" y2="149"/><line x1="692" y1="136" x2="692" y2="156"/><line x1="704" y1="140" x2="704" y2="152"/><line x1="718" y1="138" x2="718" y2="154"/><line x1="730" y1="143" x2="730" y2="149"/>
+    <line x1="748" y1="141" x2="748" y2="151"/><line x1="760" y1="135" x2="760" y2="157"/><line x1="772" y1="140" x2="772" y2="152"/><line x1="786" y1="144" x2="786" y2="148"/><line x1="798" y1="138" x2="798" y2="154"/>
+    <line x1="816" y1="142" x2="816" y2="150"/><line x1="828" y1="137" x2="828" y2="155"/><line x1="840" y1="140" x2="840" y2="152"/><line x1="854" y1="143" x2="854" y2="149"/><line x1="866" y1="136" x2="866" y2="156"/>
+    <line x1="884" y1="141" x2="884" y2="151"/><line x1="896" y1="138" x2="896" y2="154"/><line x1="908" y1="144" x2="908" y2="148"/><line x1="922" y1="137" x2="922" y2="155"/><line x1="934" y1="142" x2="934" y2="150"/>
+    <line x1="952" y1="139" x2="952" y2="153"/><line x1="964" y1="135" x2="964" y2="157"/><line x1="976" y1="142" x2="976" y2="150"/><line x1="990" y1="140" x2="990" y2="152"/><line x1="1002" y1="144" x2="1002" y2="148"/>
+    <line x1="1020" y1="138" x2="1020" y2="154"/><line x1="1032" y1="141" x2="1032" y2="151"/><line x1="1044" y1="136" x2="1044" y2="156"/><line x1="1056" y1="143" x2="1056" y2="149"/>
+  </g>
+  <text x="1110" y="150" text-anchor="middle" class="mono" font-size="11" fill="#93C5FD">Opus 48k</text>
+
+  <!-- Lane 3: Agent Actions -->
+  <rect x="48" y="170" width="124" height="32" rx="7" fill="#1B202B" stroke="#2D3546"/>
+  <text x="110" y="190.5" text-anchor="middle" class="font" font-size="12" font-weight="600" fill="#CBD5E1">Agent Actions</text>
+  <line x1="420" y1="186" x2="920" y2="186" stroke="#334155" stroke-width="1.5"/>
+
+  <rect x="186" y="170" width="240" height="32" rx="7" fill="url(#actionGrad)"/>
+  <text x="306" y="190.5" text-anchor="middle" class="font" font-size="12.5" font-weight="700" fill="#081224">▸ Stream Action Burst</text>
+
+  <rect x="546" y="170" width="240" height="32" rx="7" fill="url(#actionGrad)"/>
+  <text x="666" y="190.5" text-anchor="middle" class="font" font-size="12.5" font-weight="700" fill="#081224">▸ Barge-In &amp; Replan</text>
+
+  <rect x="912" y="170" width="240" height="32" rx="7" fill="url(#actionGrad)"/>
+  <text x="1032" y="190.5" text-anchor="middle" class="font" font-size="12.5" font-weight="700" fill="#081224">▸ Stream Action Burst</text>
+
+  <!-- ==================== PANEL 2: SKY-BRIDGE 3-LAYER ARCHITECTURE ==================== -->
+  <rect x="24" y="232" width="1152" height="522" rx="16" fill="#13161D" stroke="#232936" stroke-width="1.2"/>
+
+  <text x="48" y="266" class="font" font-size="18.5" font-weight="700" fill="#F8FAFC">SkyBridge Decoupled Architecture</text>
+  <text x="48" y="287" class="font" font-size="12.5" fill="#94A3B8">Per-app local routing bridge between Skydive.app and any custom HTTP + WebRTC Agent Server</text>
+
+  <!-- Legend top-right -->
+  <rect x="782" y="254" width="11" height="11" rx="2.5" fill="#163059" stroke="#3B82F6"/>
+  <text x="800" y="263.5" class="font" font-size="11.5" fill="#94A3B8">Media &amp; Signaling</text>
+  <rect x="920" y="254" width="11" height="11" rx="2.5" fill="#57A5FF"/>
+  <text x="938" y="263.5" class="font" font-size="11.5" fill="#94A3B8">Streaming Actions</text>
+  <rect x="1056" y="254" width="11" height="11" rx="2.5" fill="#162947" stroke="#38BDF8"/>
+  <text x="1074" y="263.5" class="font" font-size="11.5" fill="#94A3B8">Bridge Layer</text>
+
+  <!-- Left Row Labels -->
+  <g>
+    <rect x="48" y="362" width="106" height="58" rx="8" fill="#1A1F2A" stroke="#2A3142"/>
+    <text x="101" y="388" text-anchor="middle" class="font" font-size="12" font-weight="700" fill="#E2E8F0">Signaling</text>
+    <text x="101" y="406" text-anchor="middle" class="font" font-size="10.5" fill="#94A3B8">Routing &amp; Auth</text>
+
+    <rect x="48" y="434" width="106" height="58" rx="8" fill="#1A1F2A" stroke="#2A3142"/>
+    <text x="101" y="460" text-anchor="middle" class="font" font-size="12" font-weight="700" fill="#E2E8F0">Live Media</text>
+    <text x="101" y="478" text-anchor="middle" class="font" font-size="10.5" fill="#94A3B8">H.264 + Opus</text>
+
+    <rect x="48" y="506" width="106" height="58" rx="8" fill="#1A1F2A" stroke="#2A3142"/>
+    <text x="101" y="532" text-anchor="middle" class="font" font-size="12" font-weight="700" fill="#E2E8F0">Action Loop</text>
+    <text x="101" y="550" text-anchor="middle" class="font" font-size="10.5" fill="#94A3B8">DataChannel</text>
+
+    <rect x="48" y="578" width="106" height="58" rx="8" fill="#1A1F2A" stroke="#2A3142"/>
+    <text x="101" y="604" text-anchor="middle" class="font" font-size="12" font-weight="700" fill="#E2E8F0">Observability</text>
+    <text x="101" y="622" text-anchor="middle" class="font" font-size="10.5" fill="#94A3B8">Vault &amp; Traces</text>
+  </g>
+
+  <!-- ===== COLUMN 1: Skydive.app ===== -->
+  <rect x="174" y="308" width="280" height="342" rx="12" fill="#101520" stroke="#263042"/>
+  <text x="314" y="333" text-anchor="middle" class="font" font-size="14" font-weight="700" fill="#F8FAFC">Skydive.app (macOS Client)</text>
+  <text x="314" y="350" text-anchor="middle" class="font" font-size="11" fill="#94A3B8">Unmodified binary · Native WebRTC</text>
+
+  <rect x="188" y="362" width="252" height="58" rx="8" fill="#163059" stroke="#2F64B5"/>
+  <text x="314" y="386" text-anchor="middle" class="font" font-size="12" font-weight="700" fill="#EFF6FF">Bootstrap Offer &amp; Context</text>
+  <text x="314" y="405" text-anchor="middle" class="mono" font-size="10.2" fill="#93C5FD">POST /realtime/sd · offer.context</text>
+
+  <rect x="188" y="434" width="252" height="58" rx="8" fill="#163059" stroke="#2F64B5"/>
+  <text x="314" y="458" text-anchor="middle" class="font" font-size="12" font-weight="700" fill="#EFF6FF">ScreenCaptureKit + Mic</text>
+  <text x="314" y="477" text-anchor="middle" class="mono" font-size="10.2" fill="#93C5FD">H.264 (+ STIME SEI) · Opus 48 kHz</text>
+
+  <rect x="188" y="506" width="252" height="58" rx="8" fill="url(#actionGrad)"/>
+  <text x="314" y="530" text-anchor="middle" class="font" font-size="12" font-weight="700" fill="#081224">▸ Native Input &amp; Ink Overlay</text>
+  <text x="314" y="549" text-anchor="middle" class="mono" font-size="10.2" fill="#0F2342">33 GUI commands · result / input.nack</text>
+
+  <rect x="188" y="578" width="252" height="58" rx="8" fill="#192130" stroke="#2E3B52"/>
+  <text x="314" y="602" text-anchor="middle" class="font" font-size="12" font-weight="700" fill="#E2E8F0">Isolated SQLite Vaults</text>
+  <text x="314" y="621" text-anchor="middle" class="mono" font-size="10.2" fill="#94A3B8">official ↔ custom_* task isolation</text>
+
+  <!-- ===== COLUMN 2: SkyBridge (Center Highlight) ===== -->
+  <rect x="492" y="308" width="308" height="342" rx="12" fill="#111A2E" stroke="url(#bridgeBorder)" stroke-width="1.6"/>
+  <text x="646" y="333" text-anchor="middle" class="font" font-size="14" font-weight="700" fill="#38BDF8">SkyBridge (macOS Menu Bar)</text>
+  <text x="646" y="350" text-anchor="middle" class="mono" font-size="10.5" fill="#94A3B8">SkyBridge.app · crates/sky-bridge</text>
+
+  <rect x="506" y="362" width="280" height="58" rx="8" fill="#162947" stroke="#38BDF8" stroke-opacity="0.75"/>
+  <text x="646" y="385" text-anchor="middle" class="font" font-size="12" font-weight="700" fill="#F0F9FF">Split-TLS (:8443) · Watchdog · Switch</text>
+  <text x="646" y="404" text-anchor="middle" class="mono" font-size="9.8" fill="#7DD3FC">ON → Custom Server · OFF → Official :443</text>
+
+  <rect x="506" y="434" width="280" height="58" rx="8" fill="#162947" stroke="#38BDF8" stroke-opacity="0.5"/>
+  <text x="646" y="457" text-anchor="middle" class="font" font-size="12" font-weight="700" fill="#F0F9FF">Direct WebRTC Media Path</text>
+  <text x="646" y="476" text-anchor="middle" class="mono" font-size="10" fill="#7DD3FC">ICE/UDP host candidates · Sub-5ms local</text>
+
+  <rect x="506" y="506" width="280" height="58" rx="8" fill="#162947" stroke="#60A5FA" stroke-opacity="0.7"/>
+  <text x="646" y="529" text-anchor="middle" class="font" font-size="12" font-weight="700" fill="#F0F9FF">DataChannel dcid=0 Stream</text>
+  <text x="646" y="548" text-anchor="middle" class="mono" font-size="10" fill="#93C5FD">Streaming og commands ⇄ result / nack</text>
+
+  <rect x="506" y="578" width="280" height="58" rx="8" fill="#162947" stroke="#818CF8" stroke-opacity="0.7"/>
+  <text x="646" y="601" text-anchor="middle" class="font" font-size="12" font-weight="700" fill="#EEF2FF">CoreAudio (:8766) &amp; Inspector (⌘H)</text>
+  <text x="646" y="620" text-anchor="middle" class="mono" font-size="10" fill="#C7D2FE">Physical TTS speaker · Range 206 replay</text>
+
+  <!-- ===== COLUMN 3: Custom / Demo Agent Server ===== -->
+  <rect x="838" y="308" width="314" height="342" rx="12" fill="#101520" stroke="#263042"/>
+  <text x="995" y="333" text-anchor="middle" class="font" font-size="14" font-weight="700" fill="#F8FAFC">Custom / Demo Agent Server</text>
+  <text x="995" y="350" text-anchor="middle" class="mono" font-size="10.5" fill="#94A3B8">sky-bridge-protocol · sky-bridge-server-kit</text>
+
+  <rect x="852" y="362" width="286" height="58" rx="8" fill="#163059" stroke="#2F64B5"/>
+  <text x="995" y="386" text-anchor="middle" class="font" font-size="12" font-weight="700" fill="#EFF6FF">Native HTTP + WebRTC Gateway</text>
+  <text x="995" y="405" text-anchor="middle" class="mono" font-size="10.2" fill="#93C5FD">SDP Answer · dcid=0 · /healthz</text>
+
+  <rect x="852" y="434" width="286" height="58" rx="8" fill="#163059" stroke="#2F64B5"/>
+  <text x="995" y="458" text-anchor="middle" class="font" font-size="12" font-weight="700" fill="#EFF6FF">Adaptive Sampler &amp; Voice Router</text>
+  <text x="995" y="477" text-anchor="middle" class="mono" font-size="10.2" fill="#93C5FD">Settle gating · Omni / ASR barge-in</text>
+
+  <rect x="852" y="506" width="286" height="58" rx="8" fill="url(#actionGrad)"/>
+  <text x="995" y="530" text-anchor="middle" class="font" font-size="12" font-weight="700" fill="#081224">▸ Pluggable Computer-Use Agent</text>
+  <text x="995" y="549" text-anchor="middle" class="mono" font-size="10.2" fill="#0F2342">Demo Cascade or Your Own Model · og</text>
+
+  <rect x="852" y="578" width="286" height="58" rx="8" fill="#192130" stroke="#4F46E5" stroke-opacity="0.65"/>
+  <text x="995" y="602" text-anchor="middle" class="font" font-size="12" font-weight="700" fill="#EEF2FF">v2 Video-Backed Trace Archive</text>
+  <text x="995" y="621" text-anchor="middle" class="mono" font-size="10.2" fill="#A5B4FC">/skybridge/v1/trajectories (MP4/M4A)</text>
+
+  <!-- ===== ARROWS BETWEEN COLUMNS ===== -->
+  <line x1="440" y1="391" x2="502" y2="391" stroke="#60A5FA" stroke-width="1.8" marker-end="url(#arrowBlue)" marker-start="url(#arrowBlue)"/>
+  <line x1="786" y1="391" x2="848" y2="391" stroke="#38BDF8" stroke-width="1.8" marker-end="url(#arrowCyan)" marker-start="url(#arrowCyan)"/>
+
+  <line x1="440" y1="463" x2="502" y2="463" stroke="#60A5FA" stroke-width="1.8" marker-end="url(#arrowBlue)"/>
+  <line x1="786" y1="463" x2="848" y2="463" stroke="#38BDF8" stroke-width="1.8" marker-end="url(#arrowCyan)"/>
+
+  <line x1="852" y1="535" x2="790" y2="535" stroke="#60A5FA" stroke-width="1.8" stroke-dasharray="4 3" marker-end="url(#arrowBlue)"/>
+  <line x1="506" y1="535" x2="444" y2="535" stroke="#60A5FA" stroke-width="1.8" stroke-dasharray="4 3" marker-end="url(#arrowBlue)"/>
+
+  <line x1="506" y1="607" x2="444" y2="607" stroke="#64748B" stroke-width="1.5" marker-end="url(#arrowMuted)" marker-start="url(#arrowMuted)"/>
+  <line x1="852" y1="607" x2="790" y2="607" stroke="#818CF8" stroke-width="1.6" stroke-dasharray="4 3" marker-end="url(#arrowCyan)"/>
+
+  <!-- ===== BOTTOM 4 CAPABILITY CALLOUT CARDS ===== -->
+  <g transform="translate(48, 666)">
+    <rect x="0" y="0" width="264" height="72" rx="10" fill="#181D27" stroke="#262E3E"/>
+    <text x="16" y="24" class="font" font-size="12.5" font-weight="700" fill="#F1F5F9">Zero Binary Patching</text>
+    <text x="16" y="43" class="font" font-size="11" fill="#94A3B8">Darwin libproc scopes Split-TLS strictly to</text>
+    <text x="16" y="58" class="font" font-size="11" fill="#94A3B8">Skydive.app; other apps pass untouched.</text>
+
+    <rect x="280" y="0" width="264" height="72" rx="10" fill="#181D27" stroke="#262E3E"/>
+    <text x="296" y="24" class="font" font-size="12.5" font-weight="700" fill="#F1F5F9">Lease-Based Route Safety</text>
+    <text x="296" y="43" class="font" font-size="11" fill="#94A3B8">Watchdog auto-cleans /etc/hosts &amp; pf on</text>
+    <text x="296" y="58" class="font" font-size="11" fill="#94A3B8">OFF switch, quit, crash, or reboot.</text>
+
+    <rect x="560" y="0" width="264" height="72" rx="10" fill="#181D27" stroke="#262E3E"/>
+    <text x="576" y="24" class="font" font-size="12.5" font-weight="700" fill="#F1F5F9">Model-Agnostic Server Kit</text>
+    <text x="576" y="43" class="font" font-size="11" fill="#94A3B8">Swap in any voice + vision CUA backend</text>
+    <text x="576" y="58" class="font" font-size="11" fill="#94A3B8">using native HTTP + WebRTC traits.</text>
+
+    <rect x="840" y="0" width="264" height="72" rx="10" fill="#181D27" stroke="#262E3E"/>
+    <text x="856" y="24" class="font" font-size="12.5" font-weight="700" fill="#F1F5F9">Frame-Accurate Replay (⌘H)</text>
+    <text x="856" y="43" class="font" font-size="11" fill="#94A3B8">H.264/AAC v2 traces with spatial click</text>
+    <text x="856" y="58" class="font" font-size="11" fill="#94A3B8">overlays and per-turn TTFT telemetry.</text>
+  </g>
+</svg>

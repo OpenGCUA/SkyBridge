@@ -1,0 +1,988 @@
+pub mod config;
+pub mod deepseek_client;
+pub mod model_trace;
+pub mod omni_client;
+pub mod orchestrator;
+
+use crate::config::AgentServerConfig;
+use crate::orchestrator::CascadeOrchestratorBackend;
+use anyhow::Result;
+use axum::Router;
+use sky_bridge_protocol::{axum_router, serve_router, GatewayConfig};
+use sky_bridge_server_kit::build_trace_api_router;
+use std::net::SocketAddr;
+use std::sync::Arc;
+use tokio::net::TcpListener;
+use tokio::task::JoinHandle;
+
+/// Convert `AgentServerConfig` into `sky_bridge_protocol::GatewayConfig`.
+pub fn build_gateway_config(config: &AgentServerConfig) -> GatewayConfig {
+    GatewayConfig {
+        host: config.host.to_string(),
+        port: config.port,
+        tls_cert_path: config.tls_cert.clone(),
+        tls_key_path: config.tls_key.clone(),
+        ice_urls: Vec::new(),
+        udp_mux_port: None,
+    }
+}
+
+/// Construct the Axum signaling router (plus `/skybridge/v1/trajectories` read-only query API when
+/// `--trace-dir` is enabled) and pure dual-model `CascadeOrchestratorBackend`.
+pub fn build_agent_router(
+    config: AgentServerConfig,
+) -> Result<(Router, Arc<CascadeOrchestratorBackend>)> {
+    #[allow(deprecated)]
+    let _ = rustls::crypto::ring::default_provider().install_default();
+    let gw_cfg = build_gateway_config(&config);
+    let trace_dir = config.trace_dir.clone();
+    let backend = Arc::new(CascadeOrchestratorBackend::new(config)?);
+    let mut router = axum_router(backend.clone(), gw_cfg);
+    if let Some(dir) = trace_dir {
+        router = router.merge(build_trace_api_router(dir));
+    }
+    Ok((router, backend))
+}
+
+/// Run the pure Agent Server HTTP/HTTPS + WebRTC signaling endpoint (and standard trajectory API) until shutdown.
+pub async fn run_server(config: AgentServerConfig) -> Result<()> {
+    let gw_cfg = build_gateway_config(&config);
+    let (router, _backend) = build_agent_router(config)?;
+    serve_router(gw_cfg, router).await
+}
+
+/// Spawn an HTTP+WebRTC server bound to `config.host:config.port` (pass `port = 0` for an
+/// ephemeral localhost port in E2E tests) and return `(bound_addr, backend, join_handle)`.
+pub async fn spawn_ephemeral_server(
+    config: AgentServerConfig,
+) -> Result<(SocketAddr, Arc<CascadeOrchestratorBackend>, JoinHandle<()>)> {
+    let bind_target = config.bind_addr();
+    let (router, backend) = build_agent_router(config)?;
+    let listener = TcpListener::bind(bind_target).await?;
+    let local_addr = listener.local_addr()?;
+    let join = tokio::spawn(async move {
+        let _ = axum::serve(listener, router).await;
+    });
+    Ok((local_addr, backend, join))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::{
+        SecretApiKey, CUA_MODEL, DEFAULT_FRAME_SETTLE_THRESHOLD, DEFAULT_FRESH_FRAME_TIMEOUT_MS,
+        DEFAULT_JPEG_QUALITY, DEFAULT_MAX_CUA_TURNS, DEFAULT_MAX_SETTLE_MS,
+        DEFAULT_OMNI_IMAGE_INTERVAL_MS, DEFAULT_SLIDING_WINDOW_IMAGES, DEFAULT_TRACE_MAX_SESSIONS,
+        OMNI_MODEL, OMNI_VOICE,
+    };
+    use axum::body::Body;
+    use axum::http::Response;
+    use axum::routing::post;
+    use sky_bridge_protocol::sim_client::{
+        RecordingActionExecutor, SimConnectOptions, SkyBridgeSimClient,
+    };
+    use sky_bridge_protocol::{CommandUpdate, Point, ServerWireEvent, TaskState};
+    use std::convert::Infallible;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::time::Duration;
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn webrtc_e2e_closed_loop_click_and_3phase_livetyping_zero_stale_context() {
+        let mock_llm = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let llm_addr = mock_llm.local_addr().unwrap();
+        let turn_counter = Arc::new(AtomicUsize::new(0));
+        let server_turns = turn_counter.clone();
+
+        let llm_app = Router::new().route(
+            "/compatible-mode/v1/chat/completions",
+            post(move |_body: axum::body::Bytes| {
+                let server_turns = server_turns.clone();
+                async move {
+                    let turn = server_turns.fetch_add(1, Ordering::SeqCst) + 1;
+                    let stream = async_stream_chunks(if turn == 1 {
+                        vec![
+                            (0, "data: {\"choices\":[{\"delta\":{\"content\":\"move528,314\\nclick left\\ntext hello \"}}]}\n\n"),
+                            (8, "data: {\"choices\":[{\"delta\":{\"content\":\"skydive rust\\n\"}}],\"usage\":{\"prompt_tokens\":1920,\"completion_tokens\":14,\"prompt_tokens_details\":{\"cached_tokens\":1856,\"image_tokens\":407}}}\n\n"),
+                            (2, "data: [DONE]\n\n"),
+                        ]
+                    } else {
+                        vec![
+                            (0, "data: {\"choices\":[{\"delta\":{\"content\":\"finish\\n\"}}],\"usage\":{\"prompt_tokens\":2400,\"completion_tokens\":2,\"prompt_tokens_details\":{\"cached_tokens\":2330,\"image_tokens\":814}}}\n\n"),
+                            (0, "data: [DONE]\n\n"),
+                        ]
+                    });
+                    Response::builder()
+                        .header("content-type", "text/event-stream")
+                        .body(Body::from_stream(stream))
+                        .unwrap()
+                }
+            }),
+        );
+        tokio::spawn(async move {
+            let _ = axum::serve(mock_llm, llm_app).await;
+        });
+
+        let cfg = AgentServerConfig {
+            host: "127.0.0.1".parse().unwrap(),
+            port: 0,
+            tls_cert: None,
+            tls_key: None,
+            dashscope_api_key: SecretApiKey::new("unit_test_placeholder_key"),
+            dashscope_http_url: format!("http://{llm_addr}/compatible-mode/v1/chat/completions"),
+            dashscope_realtime_ws_url: "ws://127.0.0.1:9/unused".to_owned(),
+            omni_model: OMNI_MODEL.to_owned(),
+            omni_voice: OMNI_VOICE.to_owned(),
+            cua_model: CUA_MODEL.to_owned(),
+            frame_settle_threshold: DEFAULT_FRAME_SETTLE_THRESHOLD,
+            max_settle_ms: DEFAULT_MAX_SETTLE_MS,
+            fresh_frame_timeout_ms: DEFAULT_FRESH_FRAME_TIMEOUT_MS,
+            sliding_window_images: DEFAULT_SLIDING_WINDOW_IMAGES,
+            jpeg_quality: DEFAULT_JPEG_QUALITY,
+            omni_image_interval_ms: DEFAULT_OMNI_IMAGE_INTERVAL_MS,
+            max_cua_turns: DEFAULT_MAX_CUA_TURNS,
+            json_logs: false,
+            bridge_sidecar_url: None,
+            trace_dir: None,
+            trace_max_sessions: DEFAULT_TRACE_MAX_SESSIONS,
+        };
+
+        let (server_addr, _backend, server_task) = spawn_ephemeral_server(cfg).await.unwrap();
+
+        let executor = Arc::new(RecordingActionExecutor::default());
+        let sim = SkyBridgeSimClient::connect(
+            SimConnectOptions {
+                base_url: format!("http://{server_addr}"),
+                ..SimConnectOptions::default()
+            },
+            executor.clone(),
+        )
+        .await
+        .unwrap();
+
+        // Stream initial 640x360 video frame with STIME\x03 SEI before sending prompt
+        let rgb_frame1 = vec![64u8; 640 * 360 * 3];
+        sim.send_video_frame_rgb24(640, 360, &rgb_frame1, Some((100, 100)))
+            .await
+            .unwrap();
+        tokio::time::sleep(Duration::from_millis(40)).await;
+
+        sim.send_text_prompt("Click center and type hello skydive rust")
+            .await
+            .unwrap();
+
+        // Pump fresh post-action frames while watching `server_events_rx` for `TaskState::Done`!
+        let mut saw_input_accepted = false;
+        let mut saw_task_active = false;
+        let mut saw_task_done = false;
+        for i in 0..40 {
+            tokio::time::sleep(Duration::from_millis(30)).await;
+            let rgb_next = vec![(80 + (i % 10)) as u8; 640 * 360 * 3];
+            let _ = sim
+                .send_video_frame_rgb24(640, 360, &rgb_next, Some((528, 314)))
+                .await;
+
+            let mut rx = sim.server_events_rx.lock().await;
+            while let Ok(ev) = rx.try_recv() {
+                match ev {
+                    ServerWireEvent::InputAccepted { delivery, .. } => {
+                        assert_eq!(delivery, "inference_transport");
+                        saw_input_accepted = true;
+                    }
+                    ServerWireEvent::MemoryUpdate {
+                        update: Some(mutation),
+                        ..
+                    } => {
+                        if mutation
+                            .upsert_tasks
+                            .iter()
+                            .any(|t| t.state == TaskState::Active)
+                        {
+                            saw_task_active = true;
+                        }
+                        if mutation
+                            .upsert_tasks
+                            .iter()
+                            .any(|t| t.state == TaskState::Done)
+                        {
+                            saw_task_done = true;
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            if saw_task_done {
+                break;
+            }
+        }
+
+        assert!(saw_input_accepted, "expected input.accepted receipt");
+        assert!(saw_task_active, "expected active TaskRecord in memory.update");
+        assert!(saw_task_done, "expected done TaskRecord in memory.update");
+        assert_eq!(*executor.typed_text.lock().unwrap(), "hello skydive rust");
+        let clicks = executor.clicks.lock().unwrap().clone();
+        assert_eq!(clicks.len(), 1);
+        assert_eq!(clicks[0].1, Point { x: 528, y: 314 });
+        assert_eq!(clicks[0].2, "left");
+
+        // Verify 3-phase LiveTyping (`begin` -> `delta` -> `ready`) occurred!
+        let updates = executor.updates.lock().await;
+        assert!(updates.iter().any(|(_, u)| matches!(
+            u,
+            CommandUpdate::Begin { command_type, .. } if command_type == "computer.text"
+        )));
+        assert!(updates.iter().any(|(_, u)| matches!(
+            u,
+            CommandUpdate::Delta { field, .. } if field == "text"
+        )));
+
+        let _ = sim.close().await;
+        server_task.abort();
+    }
+
+    fn async_stream_chunks(
+        items: Vec<(u64, &'static str)>,
+    ) -> impl futures_util::Stream<Item = std::result::Result<bytes::Bytes, Infallible>> {
+        futures_util::stream::unfold(items.into_iter(), |mut iter| async move {
+            let (delay_ms, payload) = iter.next()?;
+            if delay_ms > 0 {
+                tokio::time::sleep(Duration::from_millis(delay_ms)).await;
+            }
+            Some((Ok(bytes::Bytes::from_static(payload.as_bytes())), iter))
+        })
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn webrtc_e2e_mid_typing_input_nack_emits_cancelled_and_recovers_post_fence() {
+        let mock_llm = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let llm_addr = mock_llm.local_addr().unwrap();
+        let turn_counter = Arc::new(AtomicUsize::new(0));
+        let server_turns = turn_counter.clone();
+
+        let llm_app = Router::new().route(
+            "/compatible-mode/v1/chat/completions",
+            post(move |_body: axum::body::Bytes| {
+                let server_turns = server_turns.clone();
+                async move {
+                    let turn = server_turns.fetch_add(1, Ordering::SeqCst) + 1;
+                    let items = if turn == 1 {
+                        // Start LiveTyping without finishing `\n`, holding SSE open so client can barge in with `input.nack`!
+                        vec![
+                            (0, "data: {\"choices\":[{\"delta\":{\"content\":\"text streaming before nack\"}}]}\n\n"),
+                            (800, "data: [DONE]\n\n"),
+                        ]
+                    } else if turn == 2 {
+                        vec![
+                            (0, "data: {\"choices\":[{\"delta\":{\"content\":\"move200,150\\nclick left\\n\"}}]}\n\n"),
+                            (0, "data: [DONE]\n\n"),
+                        ]
+                    } else {
+                        vec![
+                            (0, "data: {\"choices\":[{\"delta\":{\"content\":\"finish\\n\"}}]}\n\n"),
+                            (0, "data: [DONE]\n\n"),
+                        ]
+                    };
+                    Response::builder()
+                        .header("content-type", "text/event-stream")
+                        .body(Body::from_stream(async_stream_chunks(items)))
+                        .unwrap()
+                }
+            }),
+        );
+        tokio::spawn(async move {
+            let _ = axum::serve(mock_llm, llm_app).await;
+        });
+
+        let cfg = AgentServerConfig {
+            host: "127.0.0.1".parse().unwrap(),
+            port: 0,
+            tls_cert: None,
+            tls_key: None,
+            dashscope_api_key: SecretApiKey::new("unit_test_placeholder_key"),
+            dashscope_http_url: format!("http://{llm_addr}/compatible-mode/v1/chat/completions"),
+            dashscope_realtime_ws_url: "ws://127.0.0.1:9/unused".to_owned(),
+            omni_model: OMNI_MODEL.to_owned(),
+            omni_voice: OMNI_VOICE.to_owned(),
+            cua_model: CUA_MODEL.to_owned(),
+            frame_settle_threshold: DEFAULT_FRAME_SETTLE_THRESHOLD,
+            max_settle_ms: DEFAULT_MAX_SETTLE_MS,
+            fresh_frame_timeout_ms: DEFAULT_FRESH_FRAME_TIMEOUT_MS,
+            sliding_window_images: DEFAULT_SLIDING_WINDOW_IMAGES,
+            jpeg_quality: DEFAULT_JPEG_QUALITY,
+            omni_image_interval_ms: DEFAULT_OMNI_IMAGE_INTERVAL_MS,
+            max_cua_turns: DEFAULT_MAX_CUA_TURNS,
+            json_logs: false,
+            bridge_sidecar_url: None,
+            trace_dir: None,
+            trace_max_sessions: DEFAULT_TRACE_MAX_SESSIONS,
+        };
+
+        let (server_addr, _backend, server_task) = spawn_ephemeral_server(cfg).await.unwrap();
+        let executor = Arc::new(RecordingActionExecutor::default());
+        let sim = SkyBridgeSimClient::connect(
+            SimConnectOptions {
+                base_url: format!("http://{server_addr}"),
+                ..SimConnectOptions::default()
+            },
+            executor.clone(),
+        )
+        .await
+        .unwrap();
+
+        let rgb = vec![100u8; 640 * 360 * 3];
+        sim.send_video_frame_rgb24(640, 360, &rgb, None)
+            .await
+            .unwrap();
+        tokio::time::sleep(Duration::from_millis(40)).await;
+
+        sim.send_text_prompt("Type long essay").await.unwrap();
+
+        // Wait until `begin` (`computer.text`) arrives, then immediately send `computer.input.nack`!
+        let mut saw_begin = false;
+        for _ in 0..30 {
+            tokio::time::sleep(Duration::from_millis(15)).await;
+            if executor.updates.lock().await.iter().any(|(_, u)| {
+                matches!(u, CommandUpdate::Begin { command_type, .. } if command_type == "computer.text")
+            }) {
+                saw_begin = true;
+                break;
+            }
+        }
+        assert!(saw_begin, "expected LiveTyping op=begin before nack");
+
+        sim.send_input_nack().await.unwrap();
+
+        // Verify server immediately emitted `op: "cancelled"`!
+        let mut saw_cancelled = false;
+        for _ in 0..30 {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+            let mut rx = sim.server_events_rx.lock().await;
+            while let Ok(ev) = rx.try_recv() {
+                if let ServerWireEvent::ComputerCommands { updates, .. } = ev {
+                    if updates
+                        .iter()
+                        .any(|u| matches!(u, CommandUpdate::Cancelled { .. }))
+                    {
+                        saw_cancelled = true;
+                    }
+                }
+            }
+            if saw_cancelled {
+                break;
+            }
+        }
+        assert!(saw_cancelled, "expected immediate op=cancelled on input.nack");
+
+        // Wait >55 ms so new frame satisfies `retiredPictureNTP + 51`, then send replacement prompt!
+        tokio::time::sleep(Duration::from_millis(60)).await;
+        sim.send_video_frame_rgb24(640, 360, &rgb, None)
+            .await
+            .unwrap();
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        sim.send_text_prompt("Click recovery button").await.unwrap();
+
+        let mut recovered_done = false;
+        for i in 0..30 {
+            tokio::time::sleep(Duration::from_millis(30)).await;
+            let rgb_next = vec![(110 + (i % 5)) as u8; 640 * 360 * 3];
+            let _ = sim.send_video_frame_rgb24(640, 360, &rgb_next, None).await;
+            let mut rx = sim.server_events_rx.lock().await;
+            while let Ok(ev) = rx.try_recv() {
+                if let ServerWireEvent::MemoryUpdate {
+                    update: Some(m), ..
+                } = ev
+                {
+                    if m.upsert_tasks.iter().any(|t| t.state == TaskState::Done) {
+                        recovered_done = true;
+                    }
+                }
+            }
+            if recovered_done {
+                break;
+            }
+        }
+        assert!(recovered_done, "expected replacement task after nack to finish cleanly");
+        assert_eq!(executor.clicks.lock().unwrap().len(), 1);
+        assert_eq!(executor.clicks.lock().unwrap()[0].1, Point { x: 200, y: 150 });
+
+        let _ = sim.close().await;
+        server_task.abort();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn webrtc_e2e_post_submit_return_key_input_nack_does_not_abort_typed_task() {
+        #[allow(deprecated)]
+        let _ = rustls::crypto::ring::default_provider().install_default();
+
+        let call_idx = Arc::new(AtomicUsize::new(0));
+        let mock_llm = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let llm_addr = mock_llm.local_addr().unwrap();
+        let idx_clone = Arc::clone(&call_idx);
+        let llm_app = Router::new().route(
+            "/compatible-mode/v1/chat/completions",
+            post(move || {
+                let idx_c = Arc::clone(&idx_clone);
+                async move {
+                    let c = idx_c.fetch_add(1, Ordering::SeqCst);
+                    let items: Vec<(u64, &'static str)> = if c == 0 {
+                        vec![
+                            (0, "data: {\"choices\":[{\"delta\":{\"content\":\"move320,640\\nclick left\\n\"}}]}\n\n"),
+                            (0, "data: [DONE]\n\n"),
+                        ]
+                    } else {
+                        vec![
+                            (0, "data: {\"choices\":[{\"delta\":{\"content\":\"finish\\n\"}}]}\n\n"),
+                            (0, "data: [DONE]\n\n"),
+                        ]
+                    };
+                    Response::builder()
+                        .header("content-type", "text/event-stream")
+                        .body(Body::from_stream(async_stream_chunks(items)))
+                        .unwrap()
+                }
+            }),
+        );
+        tokio::spawn(async move {
+            let _ = axum::serve(mock_llm, llm_app).await;
+        });
+
+        let cfg = AgentServerConfig {
+            host: "127.0.0.1".parse().unwrap(),
+            port: 0,
+            tls_cert: None,
+            tls_key: None,
+            dashscope_api_key: SecretApiKey::new("unit_test_placeholder_key"),
+            dashscope_http_url: format!("http://{llm_addr}/compatible-mode/v1/chat/completions"),
+            dashscope_realtime_ws_url: "ws://127.0.0.1:9/unused".to_owned(),
+            omni_model: OMNI_MODEL.to_owned(),
+            omni_voice: OMNI_VOICE.to_owned(),
+            cua_model: CUA_MODEL.to_owned(),
+            frame_settle_threshold: DEFAULT_FRAME_SETTLE_THRESHOLD,
+            max_settle_ms: DEFAULT_MAX_SETTLE_MS,
+            fresh_frame_timeout_ms: DEFAULT_FRESH_FRAME_TIMEOUT_MS,
+            sliding_window_images: DEFAULT_SLIDING_WINDOW_IMAGES,
+            jpeg_quality: DEFAULT_JPEG_QUALITY,
+            omni_image_interval_ms: DEFAULT_OMNI_IMAGE_INTERVAL_MS,
+            max_cua_turns: DEFAULT_MAX_CUA_TURNS,
+            json_logs: false,
+            bridge_sidecar_url: None,
+            trace_dir: None,
+            trace_max_sessions: DEFAULT_TRACE_MAX_SESSIONS,
+        };
+
+        let (server_addr, _backend, server_task) = spawn_ephemeral_server(cfg).await.unwrap();
+        let executor = Arc::new(RecordingActionExecutor::default());
+        let sim = SkyBridgeSimClient::connect(
+            SimConnectOptions {
+                base_url: format!("http://{server_addr}"),
+                ..SimConnectOptions::default()
+            },
+            executor.clone(),
+        )
+        .await
+        .unwrap();
+
+        // Reproduce exact real Skydive.app sequence:
+        // 1. User submits `"打开chrome"` (`input.text.append`) before first H.264 frame arrives.
+        // 2. +3 ms later, user's Return key release / trackpad touch triggers `computer.input.nack`.
+        // 3. +64 ms later, first 1024x664 H.264 STIME frame arrives.
+        sim.send_text_prompt("打开chrome").await.unwrap();
+        tokio::time::sleep(Duration::from_millis(3)).await;
+        sim.send_input_nack().await.unwrap();
+        tokio::time::sleep(Duration::from_millis(60)).await;
+
+        let rgb = vec![120u8; 1024 * 664 * 3];
+        sim.send_video_frame_rgb24(1024, 664, &rgb, None)
+            .await
+            .unwrap();
+
+        let mut task_done = false;
+        for i in 0..40 {
+            tokio::time::sleep(Duration::from_millis(30)).await;
+            let rgb_next = vec![(125 + (i % 4)) as u8; 1024 * 664 * 3];
+            let _ = sim.send_video_frame_rgb24(1024, 664, &rgb_next, None).await;
+            let mut rx = sim.server_events_rx.lock().await;
+            while let Ok(ev) = rx.try_recv() {
+                if let ServerWireEvent::MemoryUpdate {
+                    update: Some(m), ..
+                } = ev
+                {
+                    if m.upsert_tasks.iter().any(|t| t.state == TaskState::Done) {
+                        task_done = true;
+                    }
+                }
+            }
+            if task_done {
+                break;
+            }
+        }
+        assert!(
+            task_done,
+            "typed task must complete cleanly without getting aborted by post-submit Return key computer.input.nack"
+        );
+        assert_eq!(executor.clicks.lock().unwrap().len(), 1);
+        assert_eq!(executor.clicks.lock().unwrap()[0].1, Point { x: 320, y: 640 });
+
+        let _ = sim.close().await;
+        server_task.abort();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn webrtc_e2e_cold_typed_initial_input_triggers_inspect_and_completes() {
+        #[allow(deprecated)]
+        let _ = rustls::crypto::ring::default_provider().install_default();
+
+        let call_idx = Arc::new(AtomicUsize::new(0));
+        let mock_llm = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let llm_addr = mock_llm.local_addr().unwrap();
+        let idx_clone = Arc::clone(&call_idx);
+        let llm_app = Router::new().route(
+            "/compatible-mode/v1/chat/completions",
+            post(move || {
+                let idx_c = Arc::clone(&idx_clone);
+                async move {
+                    let c = idx_c.fetch_add(1, Ordering::SeqCst);
+                    let items: Vec<(u64, &'static str)> = if c == 0 {
+                        vec![
+                            (0, "data: {\"choices\":[{\"delta\":{\"content\":\"move320,640\\nclick left\\n\"}}]}\n\n"),
+                            (0, "data: [DONE]\n\n"),
+                        ]
+                    } else {
+                        vec![
+                            (0, "data: {\"choices\":[{\"delta\":{\"content\":\"finish\\n\"}}]}\n\n"),
+                            (0, "data: [DONE]\n\n"),
+                        ]
+                    };
+                    Response::builder()
+                        .header("content-type", "text/event-stream")
+                        .body(Body::from_stream(async_stream_chunks(items)))
+                        .unwrap()
+                }
+            }),
+        );
+        tokio::spawn(async move {
+            let _ = axum::serve(mock_llm, llm_app).await;
+        });
+
+        let cfg = AgentServerConfig {
+            host: "127.0.0.1".parse().unwrap(),
+            port: 0,
+            tls_cert: None,
+            tls_key: None,
+            dashscope_api_key: SecretApiKey::new("unit_test_placeholder_key"),
+            dashscope_http_url: format!("http://{llm_addr}/compatible-mode/v1/chat/completions"),
+            dashscope_realtime_ws_url: "ws://127.0.0.1:9/unused".to_owned(),
+            omni_model: OMNI_MODEL.to_owned(),
+            omni_voice: OMNI_VOICE.to_owned(),
+            cua_model: CUA_MODEL.to_owned(),
+            frame_settle_threshold: DEFAULT_FRAME_SETTLE_THRESHOLD,
+            max_settle_ms: DEFAULT_MAX_SETTLE_MS,
+            fresh_frame_timeout_ms: 250,
+            sliding_window_images: DEFAULT_SLIDING_WINDOW_IMAGES,
+            jpeg_quality: DEFAULT_JPEG_QUALITY,
+            omni_image_interval_ms: DEFAULT_OMNI_IMAGE_INTERVAL_MS,
+            max_cua_turns: DEFAULT_MAX_CUA_TURNS,
+            json_logs: false,
+            bridge_sidecar_url: None,
+            trace_dir: None,
+            trace_max_sessions: DEFAULT_TRACE_MAX_SESSIONS,
+        };
+
+        let (server_addr, _backend, server_task) = spawn_ephemeral_server(cfg).await.unwrap();
+        let executor = Arc::new(RecordingActionExecutor::default());
+        // Connect with `initial_input = Some(["打开chrome"])` and send ZERO video frames until
+        // the server sends `CommandPayload::Inspect {}` (`computer.inspect`), matching real
+        // `Skydive.app` `v26.1214.1002552` cold typed-only behavior!
+        let sim = SkyBridgeSimClient::connect(
+            SimConnectOptions {
+                base_url: format!("http://{server_addr}"),
+                initial_input: Some(vec!["打开chrome".to_owned()]),
+                ..SimConnectOptions::default()
+            },
+            executor.clone(),
+        )
+        .await
+        .unwrap();
+
+        let mut last_inspect_count = 0usize;
+        let mut task_done = false;
+        for step in 0..60 {
+            tokio::time::sleep(Duration::from_millis(25)).await;
+            let inspect_count = executor
+                .updates
+                .lock()
+                .await
+                .iter()
+                .filter(|(_, u)| {
+                    matches!(
+                        u,
+                        CommandUpdate::Ready {
+                            command: sky_bridge_protocol::CommandPayload::Inspect {},
+                            ..
+                        }
+                    )
+                })
+                .count();
+            if inspect_count > last_inspect_count {
+                last_inspect_count = inspect_count;
+                let rgb = vec![(100 + (step % 20)) as u8; 1024 * 664 * 3];
+                sim.send_video_frame_rgb24(1024, 664, &rgb, None)
+                    .await
+                    .unwrap();
+            }
+            let mut rx = sim.server_events_rx.lock().await;
+            while let Ok(ev) = rx.try_recv() {
+                if let ServerWireEvent::MemoryUpdate {
+                    update: Some(m), ..
+                } = ev
+                {
+                    if m.upsert_tasks.iter().any(|t| t.state == TaskState::Done) {
+                        task_done = true;
+                    }
+                }
+            }
+            if task_done {
+                break;
+            }
+        }
+        assert!(
+            last_inspect_count >= 1,
+            "server must emit computer.inspect when cold typed-only session has not streamed video yet"
+        );
+        assert!(
+            task_done,
+            "cold typed-only session with lazy computer.inspect video must complete cleanly"
+        );
+        assert_eq!(executor.clicks.lock().unwrap().len(), 1);
+        assert_eq!(executor.clicks.lock().unwrap()[0].1, Point { x: 320, y: 640 });
+
+        let _ = sim.close().await;
+        server_task.abort();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn webrtc_e2e_screen_notes_ink_shapes_and_upsert_files_sync() {
+        let mock_llm = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let llm_addr = mock_llm.local_addr().unwrap();
+        let turn_counter = Arc::new(AtomicUsize::new(0));
+        let server_turns = turn_counter.clone();
+
+        let llm_app = Router::new().route(
+            "/compatible-mode/v1/chat/completions",
+            post(move |_body: axum::body::Bytes| {
+                let server_turns = server_turns.clone();
+                async move {
+                    let turn = server_turns.fetch_add(1, Ordering::SeqCst) + 1;
+                    let items = if turn == 1 {
+                        vec![
+                            (
+                                0,
+                                "data: {\"choices\":[{\"delta\":{\"content\":\"bg on #1D4ED8\\ntext1 14 320,110:计算结果：5,754\\ncircle 500,300,60 stroke #FF3B30 width 3\\npen4 #10B981 4 200,200 280,240\\n\"}}]}\n\n",
+                            ),
+                            (0, "data: [DONE]\n\n"),
+                        ]
+                    } else {
+                        vec![
+                            (0, "data: {\"choices\":[{\"delta\":{\"content\":\"finish\\n\"}}]}\n\n"),
+                            (0, "data: [DONE]\n\n"),
+                        ]
+                    };
+                    Response::builder()
+                        .header("content-type", "text/event-stream")
+                        .body(Body::from_stream(async_stream_chunks(items)))
+                        .unwrap()
+                }
+            }),
+        );
+        tokio::spawn(async move {
+            let _ = axum::serve(mock_llm, llm_app).await;
+        });
+
+        let cfg = AgentServerConfig {
+            host: "127.0.0.1".parse().unwrap(),
+            port: 0,
+            tls_cert: None,
+            tls_key: None,
+            dashscope_api_key: SecretApiKey::new("unit_test_placeholder_key"),
+            dashscope_http_url: format!("http://{llm_addr}/compatible-mode/v1/chat/completions"),
+            dashscope_realtime_ws_url: "ws://127.0.0.1:9/unused".to_owned(),
+            omni_model: OMNI_MODEL.to_owned(),
+            omni_voice: OMNI_VOICE.to_owned(),
+            cua_model: CUA_MODEL.to_owned(),
+            frame_settle_threshold: DEFAULT_FRAME_SETTLE_THRESHOLD,
+            max_settle_ms: DEFAULT_MAX_SETTLE_MS,
+            fresh_frame_timeout_ms: DEFAULT_FRESH_FRAME_TIMEOUT_MS,
+            sliding_window_images: DEFAULT_SLIDING_WINDOW_IMAGES,
+            jpeg_quality: DEFAULT_JPEG_QUALITY,
+            omni_image_interval_ms: DEFAULT_OMNI_IMAGE_INTERVAL_MS,
+            max_cua_turns: DEFAULT_MAX_CUA_TURNS,
+            json_logs: false,
+            bridge_sidecar_url: None,
+            trace_dir: None,
+            trace_max_sessions: DEFAULT_TRACE_MAX_SESSIONS,
+        };
+
+        let notes_dir = std::env::temp_dir().join(format!(
+            "skydive_safe_notes_{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        let (server_addr, _backend, server_task) = spawn_ephemeral_server(cfg).await.unwrap();
+        let executor = Arc::new(RecordingActionExecutor::default());
+        let sim = SkyBridgeSimClient::connect(
+            SimConnectOptions {
+                base_url: format!("http://{server_addr}"),
+                context: format!(
+                    "Screen 640×360.\nDefault text1 SIZE=14\nDefault save folder: \"{}\"",
+                    notes_dir.display()
+                ),
+                ..SimConnectOptions::default()
+            },
+            executor.clone(),
+        )
+        .await
+        .unwrap();
+
+        let rgb = vec![96u8; 640 * 360 * 3];
+        sim.send_video_frame_rgb24(640, 360, &rgb, None)
+            .await
+            .unwrap();
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        sim.send_text_prompt("在屏幕上圈出并打印笔记：计算结果：5,754")
+            .await
+            .unwrap();
+
+        let mut saw_task_done = false;
+        let mut saw_any_upsert_files = false;
+        for i in 0..40 {
+            tokio::time::sleep(Duration::from_millis(30)).await;
+            let rgb_next = vec![(100 + (i % 6)) as u8; 640 * 360 * 3];
+            let _ = sim.send_video_frame_rgb24(640, 360, &rgb_next, None).await;
+            let mut rx = sim.server_events_rx.lock().await;
+            while let Ok(ev) = rx.try_recv() {
+                if let ServerWireEvent::MemoryUpdate {
+                    update: Some(m), ..
+                } = ev
+                {
+                    if !m.upsert_files.is_empty() {
+                        saw_any_upsert_files = true;
+                    }
+                    if m.upsert_tasks.iter().any(|t| t.state == TaskState::Done) {
+                        saw_task_done = true;
+                    }
+                }
+            }
+            if saw_task_done {
+                break;
+            }
+        }
+
+        assert!(saw_task_done, "expected task completion");
+        assert!(
+            !saw_any_upsert_files,
+            "Agent must NEVER pollute Skydive.app primary.sqlite3 with unencrypted upsert_files"
+        );
+        let saved_md = std::fs::read_to_string(notes_dir.join("note-task-1.md")).unwrap();
+        assert!(saved_md.contains("计算结果：5,754"));
+        let _ = std::fs::remove_dir_all(&notes_dir);
+
+        let updates = executor.updates.lock().await;
+        assert!(updates.iter().any(|(_, u)| matches!(
+            u,
+            CommandUpdate::Ready {
+                command: sky_bridge_protocol::CommandPayload::Ink { tool, text: Some(t), .. },
+                ..
+            } if tool == "text1" && t == "计算结果：5,754"
+        )));
+        assert!(updates.iter().any(|(_, u)| matches!(
+            u,
+            CommandUpdate::Ready {
+                command: sky_bridge_protocol::CommandPayload::Circle { radius, .. },
+                ..
+            } if *radius == 60
+        )));
+
+        let _ = sim.close().await;
+        server_task.abort();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn webrtc_e2e_peer_error_feedback_and_video_backed_model_trace() {
+        let trace_root = std::env::temp_dir().join(format!(
+            "skydive_e2e_trace_{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        let mock_llm = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let llm_addr = mock_llm.local_addr().unwrap();
+        let turn_counter = Arc::new(AtomicUsize::new(0));
+        let server_turns = turn_counter.clone();
+        let turn2_body_captured = Arc::new(tokio::sync::Mutex::new(String::new()));
+        let turn2_cap_clone = turn2_body_captured.clone();
+
+        let llm_app = Router::new().route(
+            "/compatible-mode/v1/chat/completions",
+            post(move |body: axum::body::Bytes| {
+                let server_turns = server_turns.clone();
+                let turn2_cap_clone = turn2_cap_clone.clone();
+                async move {
+                    let turn = server_turns.fetch_add(1, Ordering::SeqCst) + 1;
+                    let items = if turn == 1 {
+                        vec![
+                            // Delay completion slightly so our simulated PeerError arrives during Turn 1 execution
+                            (0, "data: {\"choices\":[{\"delta\":{\"content\":\"hotkey spotlight\\nsleep 120\\n\"}}]}\n\n"),
+                            (0, "data: [DONE]\n\n"),
+                        ]
+                    } else if turn == 2 {
+                        *turn2_cap_clone.lock().await =
+                            String::from_utf8_lossy(&body).into_owned();
+                        vec![
+                            (0, "data: {\"choices\":[{\"delta\":{\"content\":\"move320,340\\nclick left\\n\"}}]}\n\n"),
+                            (0, "data: [DONE]\n\n"),
+                        ]
+                    } else {
+                        vec![
+                            (0, "data: {\"choices\":[{\"delta\":{\"content\":\"finish\\n\"}}]}\n\n"),
+                            (0, "data: [DONE]\n\n"),
+                        ]
+                    };
+                    Response::builder()
+                        .header("content-type", "text/event-stream")
+                        .body(Body::from_stream(async_stream_chunks(items)))
+                        .unwrap()
+                }
+            }),
+        );
+        tokio::spawn(async move {
+            let _ = axum::serve(mock_llm, llm_app).await;
+        });
+
+        let cfg = AgentServerConfig {
+            host: "127.0.0.1".parse().unwrap(),
+            port: 0,
+            tls_cert: None,
+            tls_key: None,
+            dashscope_api_key: SecretApiKey::new("sk-unit-test-secret-credential"),
+            dashscope_http_url: format!("http://{llm_addr}/compatible-mode/v1/chat/completions"),
+            dashscope_realtime_ws_url: "ws://127.0.0.1:9/unused".to_owned(),
+            omni_model: OMNI_MODEL.to_owned(),
+            omni_voice: OMNI_VOICE.to_owned(),
+            cua_model: CUA_MODEL.to_owned(),
+            frame_settle_threshold: DEFAULT_FRAME_SETTLE_THRESHOLD,
+            max_settle_ms: DEFAULT_MAX_SETTLE_MS,
+            fresh_frame_timeout_ms: DEFAULT_FRESH_FRAME_TIMEOUT_MS,
+            sliding_window_images: DEFAULT_SLIDING_WINDOW_IMAGES,
+            jpeg_quality: DEFAULT_JPEG_QUALITY,
+            omni_image_interval_ms: DEFAULT_OMNI_IMAGE_INTERVAL_MS,
+            max_cua_turns: DEFAULT_MAX_CUA_TURNS,
+            json_logs: false,
+            bridge_sidecar_url: None,
+            trace_dir: Some(trace_root.clone()),
+            trace_max_sessions: 5,
+        };
+
+        let (server_addr, _backend, server_task) = spawn_ephemeral_server(cfg).await.unwrap();
+        let executor = Arc::new(RecordingActionExecutor::default());
+        let sim = SkyBridgeSimClient::connect(
+            SimConnectOptions {
+                base_url: format!("http://{server_addr}"),
+                ..SimConnectOptions::default()
+            },
+            executor.clone(),
+        )
+        .await
+        .unwrap();
+
+        let rgb = vec![72u8; 640 * 360 * 3];
+        sim.send_video_frame_rgb24(640, 360, &rgb, None)
+            .await
+            .unwrap();
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        sim.send_text_prompt("打开 Chrome").await.unwrap();
+
+        // Emit a real `ClientWireEvent::Error` (`PeerError`) during Turn 1's `sleep 120` window!
+        let mut injected_peer_error = false;
+        let mut task_done = false;
+        for i in 0..50 {
+            tokio::time::sleep(Duration::from_millis(25)).await;
+            if !injected_peer_error && !executor.updates.lock().await.is_empty() {
+                injected_peer_error = true;
+                sim.send_client_event(&sky_bridge_protocol::ClientWireEvent::Error {
+                    event_id: "err_spot_1".into(),
+                    code: "command_failed".into(),
+                    command_id: Some("cmd_1_1".into()),
+                    message: Some(
+                        "Could not execute spotlight: Enable spotlight in System Settings".into(),
+                    ),
+                    observed_at_ntp_ms: 0,
+                })
+                .await
+                .unwrap();
+            }
+            let rgb_next = vec![(80 + (i % 8)) as u8; 640 * 360 * 3];
+            let _ = sim.send_video_frame_rgb24(640, 360, &rgb_next, None).await;
+            let mut rx = sim.server_events_rx.lock().await;
+            while let Ok(ev) = rx.try_recv() {
+                if let ServerWireEvent::MemoryUpdate {
+                    update: Some(m), ..
+                } = ev
+                {
+                    if m.upsert_tasks.iter().any(|t| t.state == TaskState::Done) {
+                        task_done = true;
+                    }
+                }
+            }
+            if task_done {
+                break;
+            }
+        }
+        assert!(task_done, "task must recover after PeerError and complete cleanly");
+        let t2_req = turn2_body_captured.lock().await.clone();
+        assert!(
+            t2_req.contains("Could not execute spotlight"),
+            "Turn 2 prompt must include Turn 1 Client PeerError diagnostic; got: {t2_req}"
+        );
+
+        let _ = sim.close().await;
+        tokio::time::sleep(Duration::from_millis(250)).await;
+
+        // Verify the standard /skybridge/v1/trajectories HTTP endpoint returns this session!
+        let http_client = reqwest::Client::builder().no_proxy().build().unwrap();
+        let list_resp: serde_json::Value = http_client
+            .get(format!("http://{server_addr}/skybridge/v1/trajectories"))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(list_resp["ok"], true);
+        let sessions = list_resp["sessions"].as_array().unwrap();
+        assert_eq!(sessions.len(), 1);
+        let folder_name = sessions[0]["folder_name"].as_str().unwrap().to_owned();
+        let detail_resp: serde_json::Value = http_client
+            .get(format!("http://{server_addr}/skybridge/v1/trajectories/{folder_name}"))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(detail_resp["detail"]["cua_turns"].as_array().unwrap().len(), 3);
+
+        server_task.abort();
+
+        let session_dirs: Vec<_> = std::fs::read_dir(&trace_root)
+            .unwrap()
+            .flatten()
+            .map(|e| e.path())
+            .filter(|p| p.is_dir())
+            .collect();
+        assert_eq!(session_dirs.len(), 1);
+        let sdir = &session_dirs[0];
+        assert!(sdir.join("session_meta.json").is_file());
+        let jsonl = std::fs::read_to_string(sdir.join("cua_turns.jsonl")).unwrap();
+        assert!(!jsonl.contains("data:image/jpeg;base64,"));
+        assert!(!jsonl.contains("sk-unit-test-secret-credential"));
+        assert_eq!(jsonl.lines().count(), 3);
+
+        let _ = std::fs::remove_dir_all(&trace_root);
+    }
+}

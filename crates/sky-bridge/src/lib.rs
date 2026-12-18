@@ -1,0 +1,371 @@
+//! # `sky-bridge`
+//!
+//! 100% Agent-Server-Independent macOS Skydive Bridge daemon.
+//! Zero LLM credentials, zero model prompts, zero vendor coupling:
+//! - Darwin `libproc` per-process Split-TLS (`:8443`) & `SOCKS5` (`:1086`) with `rcgen` local CA
+//! - Passwordless runtime toggling between **Official OpenAI** (clean system routing) and
+//!   **Custom Agent Server** (`http(s)://` WebRTC signaling forwarder) backed by a connection-bound
+//!   Route Watchdog `LaunchDaemon`
+//! - Dual-profile `Tasks.vault/official` <-> `Tasks.vault/custom_<hash>` SQLite isolation & `AQAA` sanitizer
+//! - Bridge-hosted macOS `CoreAudio` `24 kHz` physical speaker playout sidecar (`:8766`)
+
+pub mod admin_api;
+pub mod local_audio;
+pub mod profile_vault;
+pub mod route_watchdog;
+pub mod trajectories;
+pub mod upstream_router;
+
+use crate::admin_api::{
+    default_bridge_config_path, normalize_upstream_url, spawn_admin_server, BridgeControlState,
+    ManagedAgentSpec, PersistedBridgeConfig, DEFAULT_ADMIN_ADDR, DEFAULT_CUSTOM_UPSTREAM_URL,
+};
+use crate::local_audio::LocalAudioPlayer;
+use crate::profile_vault::{
+    default_skydive_app_support_dir, profile_key_for_mode, switch_tasks_vault_in_dir,
+};
+use crate::route_watchdog::{RouteLeaseClient, DEFAULT_WATCHDOG_SOCKET_PATH};
+use crate::upstream_router::{
+    build_bridge_gateway_router, BridgeRoutingMode, DynamicUpstreamTarget,
+};
+use anyhow::{Context, Result};
+use clap::Parser;
+use sky_bridge_protocol::{
+    default_cert_dir, ensure_local_tls_certs, resolve_or_init_tls_acceptor, PerAppSplitProxy,
+    PerAppSplitProxyConfig, RunningSocks5Proxy, RunningSplitProxy, Socks5LoopbackProxy,
+};
+use std::collections::HashSet;
+use std::net::SocketAddr;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, RwLock};
+use std::time::Duration;
+use tokio::sync::Mutex;
+use tracing::info;
+
+#[derive(Parser, Clone, Debug)]
+#[command(
+    name = "sky-bridge",
+    about = "Agent-server-independent macOS Skydive Bridge daemon & Official/Custom switcher"
+)]
+pub struct BridgeCli {
+    /// Darwin `libproc` PID-aware L4 TCP/TLS split-router bind address.
+    #[arg(long, env = "SKY_BRIDGE_SPLIT_TLS_ADDR", default_value = "127.0.0.1:8443")]
+    pub split_tls_addr: SocketAddr,
+
+    /// Built-in RFC 1928 SOCKS5 -> local TLS gateway bind address.
+    #[arg(long, env = "SKY_BRIDGE_SOCKS5_ADDR", default_value = "127.0.0.1:1086")]
+    pub socks5_addr: Option<SocketAddr>,
+
+    /// Local control-plane & CoreAudio sidecar HTTP bind address for the macOS Menu Bar App.
+    #[arg(long, env = "SKY_BRIDGE_ADMIN_ADDR", default_value = DEFAULT_ADMIN_ADDR)]
+    pub admin_addr: SocketAddr,
+
+    /// Initial upstream Custom Agent Server URL (`http://...` or `https://...`).
+    #[arg(long, env = "SKY_BRIDGE_UPSTREAM_URL")]
+    pub upstream_url: Option<String>,
+
+    /// Initial routing mode (`custom` or `official`).
+    #[arg(long, env = "SKY_BRIDGE_MODE")]
+    pub mode: Option<String>,
+
+    /// Comma-separated process names or executable path substrings intercepted by `--split-tls-addr`.
+    #[arg(
+        long,
+        env = "SKY_BRIDGE_INTERCEPT_PROCESS",
+        value_delimiter = ',',
+        default_value = "Skydive"
+    )]
+    pub intercept_process: Vec<String>,
+
+    /// Directory for pure-Rust `rcgen` local Root CA (`sky-bridge-ca.pem`) and `chatgpt.com` leaf certs.
+    #[arg(long, env = "SKY_BRIDGE_CERT_DIR")]
+    pub cert_dir: Option<PathBuf>,
+
+    /// Generate/verify local TLS certificates and exit 0.
+    #[arg(long, default_value_t = false)]
+    pub init_certs: bool,
+
+    /// Run as the root Route Watchdog LaunchDaemon (manages `/etc/hosts` + `pf` via Unix socket lease).
+    #[arg(long, default_value_t = false)]
+    pub route_watchdog: bool,
+
+    /// Unix domain socket path for the privileged Route Watchdog daemon.
+    #[arg(
+        long,
+        env = "SKY_BRIDGE_WATCHDOG_SOCKET",
+        default_value = DEFAULT_WATCHDOG_SOCKET_PATH
+    )]
+    pub watchdog_socket: PathBuf,
+
+    /// Disable connecting to the host Route Watchdog socket (for isolated unit/E2E tests).
+    #[arg(long, default_value_t = false)]
+    pub no_route_watchdog: bool,
+
+    /// Persisted Bridge settings JSON path (`~/.config/sky-bridge/config.json`).
+    #[arg(long, env = "SKY_BRIDGE_CONFIG")]
+    pub config_file: Option<PathBuf>,
+
+    /// Optional override for `~/Library/Application Support/com.openai.sky.dive` (pass empty to disable vaulting in tests).
+    #[arg(long, env = "SKY_BRIDGE_APP_SUPPORT_DIR")]
+    pub app_support_dir: Option<PathBuf>,
+
+    /// Disable automatic `Tasks` SQLite vault symlink management.
+    #[arg(long, default_value_t = false)]
+    pub no_vault_isolation: bool,
+
+    /// Optional path to `Skydive.app` bundle for automatic relaunch on mode switch.
+    #[arg(long, env = "SKY_BRIDGE_APP_PATH")]
+    pub skydive_app_path: Option<PathBuf>,
+
+    /// Enable Bridge CoreAudio physical speaker playout (`24 kHz` mono `s16le`).
+    #[arg(long, env = "SKY_BRIDGE_LOCAL_AUDIO_PLAYOUT", default_value_t = true)]
+    pub local_audio_playout: bool,
+
+    /// Optional macOS CoreAudio output device name/UID substring.
+    #[arg(long, env = "SKY_BRIDGE_AUDIO_OUTPUT_DEVICE")]
+    pub audio_output_device: Option<String>,
+
+    /// Optional path to local default `omni-deepseek-cascade` binary for Menu Bar 1-click start/stop.
+    #[arg(long, env = "SKY_BRIDGE_MANAGED_AGENT_BIN")]
+    pub managed_agent_bin: Option<PathBuf>,
+
+    /// Optional `.env` file passed to the managed local agent when started from Menu Bar.
+    #[arg(long, env = "SKY_BRIDGE_MANAGED_AGENT_ENV_FILE")]
+    pub managed_agent_env_file: Option<PathBuf>,
+
+    /// Trace directory passed to the managed local agent.
+    #[arg(
+        long,
+        env = "SKY_BRIDGE_TRACE_DIR",
+        default_value = "logs/model_traces"
+    )]
+    pub trace_dir: PathBuf,
+
+    /// Emit JSON structured logs.
+    #[arg(long, env = "SKY_BRIDGE_JSON_LOGS", default_value_t = false)]
+    pub json_logs: bool,
+}
+
+pub struct RunningBridgeDaemon {
+    pub split_proxy: Arc<RunningSplitProxy>,
+    pub socks5_proxy: Option<RunningSocks5Proxy>,
+    pub admin_addr: SocketAddr,
+    pub control_state: Arc<BridgeControlState>,
+}
+
+impl RunningBridgeDaemon {
+    pub async fn shutdown(&self) {
+        // 1. Immediately release the Route Watchdog lease so `/etc/hosts` + `pf` are restored cleanly
+        self.control_state.route_lease.deactivate_and_stop().await;
+
+        // 2. Stop any managed Quick-Start demo agent child process
+        let mut guard = self.control_state.managed_agent_child.lock().await;
+        if let Some(mut child) = guard.take() {
+            let _ = child.kill().await;
+            let _ = child.wait().await;
+        }
+    }
+}
+
+pub fn init_bridge_certs(cert_dir: Option<&Path>) -> Result<sky_bridge_protocol::LocalTlsCertBundle> {
+    #[allow(deprecated)]
+    let _ = rustls::crypto::ring::default_provider().install_default();
+    let dir = cert_dir
+        .map(Path::to_path_buf)
+        .unwrap_or_else(default_cert_dir);
+    ensure_local_tls_certs(&dir)
+}
+
+pub async fn start_bridge_daemon(cli: BridgeCli) -> Result<RunningBridgeDaemon> {
+    #[allow(deprecated)]
+    let _ = rustls::crypto::ring::default_provider().install_default();
+
+    let config_path = cli.config_file.unwrap_or_else(default_bridge_config_path);
+    let mut persisted = PersistedBridgeConfig::load_or_default(&config_path);
+
+    if let Some(url) = cli.upstream_url.as_deref() {
+        let clean = normalize_upstream_url(url);
+        if !clean.is_empty() {
+            persisted.upstream_url = clean;
+        }
+    }
+    if persisted.upstream_url.is_empty() {
+        persisted.upstream_url = DEFAULT_CUSTOM_UPSTREAM_URL.to_owned();
+    }
+    if let Some(m) = cli.mode.as_deref() {
+        persisted.mode = if m.eq_ignore_ascii_case("official") {
+            BridgeRoutingMode::Official
+        } else {
+            BridgeRoutingMode::Custom
+        };
+    }
+    if !cli.local_audio_playout {
+        persisted.local_audio_enabled = false;
+    }
+    persisted.save(&config_path);
+
+    let local_audio = LocalAudioPlayer::new(
+        persisted.local_audio_enabled,
+        cli.audio_output_device.as_deref(),
+    );
+
+    let target = Arc::new(RwLock::new(DynamicUpstreamTarget {
+        mode: persisted.mode,
+        upstream_url: persisted.upstream_url.clone(),
+    }));
+
+    let trace_dir_abs = crate::trajectories::resolve_trace_root(&cli.trace_dir);
+    let gateway_router = build_bridge_gateway_router(Arc::clone(&target));
+    let tls_acceptor = resolve_or_init_tls_acceptor(None, None, cli.cert_dir.as_deref())
+        .context("failed initializing local TLS certificate acceptor for sky-bridge")?;
+
+    let cleaned_procs: Vec<String> = cli
+        .intercept_process
+        .iter()
+        .map(|s| s.trim())
+        .filter(|s| !s.is_empty())
+        .map(ToOwned::to_owned)
+        .collect();
+    let split_cfg = PerAppSplitProxyConfig {
+        bind_addr: cli.split_tls_addr,
+        bind_ipv6_loopback: true,
+        intercept_processes: if cleaned_procs.is_empty() {
+            vec!["Skydive".to_owned()]
+        } else {
+            cleaned_procs
+        },
+        intercept_pids: HashSet::new(),
+        ..PerAppSplitProxyConfig::default()
+    };
+
+    let split_proxy = Arc::new(
+        PerAppSplitProxy::spawn(split_cfg, tls_acceptor.clone(), gateway_router.clone()).await?,
+    );
+    split_proxy.set_intercept_enabled(persisted.mode == BridgeRoutingMode::Custom);
+
+    let socks5_proxy = if let Some(s_addr) = cli.socks5_addr {
+        Some(Socks5LoopbackProxy::spawn(s_addr, tls_acceptor, gateway_router).await?)
+    } else {
+        None
+    };
+
+    let app_support_dir = if cli.no_vault_isolation {
+        None
+    } else {
+        cli.app_support_dir.or_else(default_skydive_app_support_dir)
+    };
+
+    // Ensure initial `Tasks` SQLite vault matches startup mode without killing Skydive mid-boot if already aligned:
+    if let Some(ref support_dir) = app_support_dir {
+        let desired_profile = profile_key_for_mode(
+            persisted.mode == BridgeRoutingMode::Official,
+            &persisted.upstream_url,
+        );
+        if support_dir.exists() {
+            let _ = switch_tasks_vault_in_dir(support_dir, &desired_profile);
+        }
+    }
+
+    let config_dir = config_path
+        .parent()
+        .unwrap_or_else(|| Path::new("."))
+        .to_path_buf();
+    let managed_agent_spec = resolve_managed_agent_spec(
+        cli.managed_agent_bin,
+        cli.managed_agent_env_file,
+        &config_dir,
+        trace_dir_abs.clone(),
+    );
+
+    let probe_client = reqwest::Client::builder()
+        .timeout(Duration::from_millis(1_500))
+        .no_proxy()
+        .build()?;
+
+    // Bind admin listener first to know actual port if `:0` was requested in tests
+    let admin_listener = tokio::net::TcpListener::bind(cli.admin_addr).await?;
+    let bound_admin_addr = admin_listener.local_addr()?;
+    let admin_base_url = format!("http://{bound_admin_addr}");
+
+    let route_lease = if cli.no_route_watchdog {
+        RouteLeaseClient::disabled()
+    } else {
+        RouteLeaseClient::spawn(
+            cli.watchdog_socket.clone(),
+            persisted.mode == BridgeRoutingMode::Custom,
+        )
+    };
+
+    let control_state = Arc::new(BridgeControlState {
+        config_path,
+        persisted: Mutex::new(persisted.clone()),
+        target,
+        split_proxy: Some(Arc::clone(&split_proxy)),
+        route_lease,
+        local_audio,
+        app_support_dir,
+        skydive_app_override: cli.skydive_app_path,
+        probe_client,
+        managed_agent_spec,
+        managed_agent_child: Mutex::new(None),
+        trace_dir: trace_dir_abs,
+        admin_base_url,
+    });
+
+    let admin_router = crate::admin_api::build_admin_router(Arc::clone(&control_state));
+    tokio::spawn(async move {
+        let _ = axum::serve(admin_listener, admin_router).await;
+    });
+
+    // Keep unused helper reference live for public consumers
+    let _ = spawn_admin_server;
+
+    info!(
+        split_tls_addr = %split_proxy.primary_addr,
+        admin_addr = %bound_admin_addr,
+        mode = persisted.mode.as_str(),
+        upstream_url = %persisted.upstream_url,
+        "sky-bridge daemon started (100% agent-server-independent)"
+    );
+
+    Ok(RunningBridgeDaemon {
+        split_proxy,
+        socks5_proxy,
+        admin_addr: bound_admin_addr,
+        control_state,
+    })
+}
+
+fn resolve_managed_agent_spec(
+    explicit_bin: Option<PathBuf>,
+    env_file: Option<PathBuf>,
+    config_dir: &Path,
+    trace_dir: PathBuf,
+) -> Option<ManagedAgentSpec> {
+    let bin = explicit_bin.or_else(|| {
+        let exe = std::env::current_exe().ok()?;
+        let dir = exe.parent()?;
+        for candidate in ["omni-deepseek-cascade", "skydive-agent-server"] {
+            let p = dir.join(candidate);
+            if p.is_file() {
+                return Some(p);
+            }
+        }
+        None
+    })?;
+    let resolved_env_file = env_file.or_else(|| Some(config_dir.join("demo.env")));
+    let log_path = std::env::var_os("HOME")
+        .map(|h| PathBuf::from(h).join("Library/Logs/SkyBridge/demo_agent.log"))
+        .unwrap_or_else(|| {
+            trace_dir
+                .parent()
+                .unwrap_or_else(|| Path::new("logs"))
+                .join("managed_cascade_agent.log")
+        });
+    Some(ManagedAgentSpec {
+        binary_path: bin,
+        env_file: resolved_env_file,
+        trace_dir,
+        log_path,
+    })
+}
