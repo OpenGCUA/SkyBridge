@@ -1,8 +1,12 @@
+pub mod anthropic_client;
 pub mod config;
+pub mod cua_client;
 pub mod deepseek_client;
 pub mod model_trace;
 pub mod omni_client;
 pub mod orchestrator;
+pub mod providers;
+pub mod voice_realtime;
 
 use crate::config::AgentServerConfig;
 use crate::orchestrator::CascadeOrchestratorBackend;
@@ -75,6 +79,7 @@ mod tests {
         DEFAULT_OMNI_IMAGE_INTERVAL_MS, DEFAULT_SLIDING_WINDOW_IMAGES, DEFAULT_TRACE_MAX_SESSIONS,
         OMNI_MODEL, OMNI_VOICE,
     };
+    use crate::providers::{CoordinateSpace, ProviderId, VoiceProtocol};
     use axum::body::Body;
     use axum::http::Response;
     use axum::routing::post;
@@ -127,6 +132,9 @@ mod tests {
             port: 0,
             tls_cert: None,
             tls_key: None,
+            provider: ProviderId::Dashscope,
+            voice_protocol: VoiceProtocol::DashScopeRealtime,
+            coordinate_space: CoordinateSpace::Auto,
             dashscope_api_key: SecretApiKey::new("unit_test_placeholder_key"),
             dashscope_http_url: format!("http://{llm_addr}/compatible-mode/v1/chat/completions"),
             dashscope_realtime_ws_url: "ws://127.0.0.1:9/unused".to_owned(),
@@ -297,6 +305,9 @@ mod tests {
             port: 0,
             tls_cert: None,
             tls_key: None,
+            provider: ProviderId::Dashscope,
+            voice_protocol: VoiceProtocol::DashScopeRealtime,
+            coordinate_space: CoordinateSpace::Auto,
             dashscope_api_key: SecretApiKey::new("unit_test_placeholder_key"),
             dashscope_http_url: format!("http://{llm_addr}/compatible-mode/v1/chat/completions"),
             dashscope_realtime_ws_url: "ws://127.0.0.1:9/unused".to_owned(),
@@ -450,6 +461,9 @@ mod tests {
             port: 0,
             tls_cert: None,
             tls_key: None,
+            provider: ProviderId::Dashscope,
+            voice_protocol: VoiceProtocol::DashScopeRealtime,
+            coordinate_space: CoordinateSpace::Auto,
             dashscope_api_key: SecretApiKey::new("unit_test_placeholder_key"),
             dashscope_http_url: format!("http://{llm_addr}/compatible-mode/v1/chat/completions"),
             dashscope_realtime_ws_url: "ws://127.0.0.1:9/unused".to_owned(),
@@ -568,6 +582,9 @@ mod tests {
             port: 0,
             tls_cert: None,
             tls_key: None,
+            provider: ProviderId::Dashscope,
+            voice_protocol: VoiceProtocol::DashScopeRealtime,
+            coordinate_space: CoordinateSpace::Auto,
             dashscope_api_key: SecretApiKey::new("unit_test_placeholder_key"),
             dashscope_http_url: format!("http://{llm_addr}/compatible-mode/v1/chat/completions"),
             dashscope_realtime_ws_url: "ws://127.0.0.1:9/unused".to_owned(),
@@ -702,6 +719,9 @@ mod tests {
             port: 0,
             tls_cert: None,
             tls_key: None,
+            provider: ProviderId::Dashscope,
+            voice_protocol: VoiceProtocol::DashScopeRealtime,
+            coordinate_space: CoordinateSpace::Auto,
             dashscope_api_key: SecretApiKey::new("unit_test_placeholder_key"),
             dashscope_http_url: format!("http://{llm_addr}/compatible-mode/v1/chat/completions"),
             dashscope_realtime_ws_url: "ws://127.0.0.1:9/unused".to_owned(),
@@ -859,6 +879,9 @@ mod tests {
             port: 0,
             tls_cert: None,
             tls_key: None,
+            provider: ProviderId::Dashscope,
+            voice_protocol: VoiceProtocol::DashScopeRealtime,
+            coordinate_space: CoordinateSpace::Auto,
             dashscope_api_key: SecretApiKey::new("sk-unit-test-secret-credential"),
             dashscope_http_url: format!("http://{llm_addr}/compatible-mode/v1/chat/completions"),
             dashscope_realtime_ws_url: "ws://127.0.0.1:9/unused".to_owned(),
@@ -984,5 +1007,221 @@ mod tests {
         assert_eq!(jsonl.lines().count(), 3);
 
         let _ = std::fs::remove_dir_all(&trace_root);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn webrtc_e2e_multi_provider_anthropic_and_norm1000_local_typed_only() {
+        // 1. Native Anthropic Messages SSE backend in typed-only mode (`VoiceProtocol::None`)
+        let mock_ant = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let ant_addr = mock_ant.local_addr().unwrap();
+        let ant_turns = Arc::new(AtomicUsize::new(0));
+        let ant_turns_srv = ant_turns.clone();
+        let ant_app = Router::new().route(
+            "/v1/messages",
+            post(move |_body: axum::body::Bytes| {
+                let ant_turns_srv = ant_turns_srv.clone();
+                async move {
+                    let turn = ant_turns_srv.fetch_add(1, Ordering::SeqCst) + 1;
+                    let items = if turn == 1 {
+                        vec![
+                            (0, "event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"usage\":{\"input_tokens\":500}}}\n\n"),
+                            (0, "event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"move320,180\\nclick left\\n\"}}\n\n"),
+                            (0, "event: message_stop\ndata: {\"type\":\"message_stop\"}\n\n"),
+                        ]
+                    } else {
+                        vec![
+                            (0, "event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"finish\\n\"}}\n\n"),
+                            (0, "event: message_stop\ndata: {\"type\":\"message_stop\"}\n\n"),
+                        ]
+                    };
+                    Response::builder()
+                        .header("content-type", "text/event-stream")
+                        .body(Body::from_stream(async_stream_chunks(items)))
+                        .unwrap()
+                }
+            }),
+        );
+        tokio::spawn(async move {
+            let _ = axum::serve(mock_ant, ant_app).await;
+        });
+
+        let ant_cfg = AgentServerConfig {
+            host: "127.0.0.1".parse().unwrap(),
+            port: 0,
+            tls_cert: None,
+            tls_key: None,
+            provider: ProviderId::Anthropic,
+            voice_protocol: VoiceProtocol::None,
+            coordinate_space: CoordinateSpace::Auto,
+            dashscope_api_key: SecretApiKey::new("sk-ant-test-key"),
+            dashscope_http_url: format!("http://{ant_addr}/v1/messages"),
+            dashscope_realtime_ws_url: String::new(),
+            omni_model: String::new(),
+            omni_voice: String::new(),
+            cua_model: "claude-sonnet-4-20250514".to_owned(),
+            frame_settle_threshold: DEFAULT_FRAME_SETTLE_THRESHOLD,
+            max_settle_ms: DEFAULT_MAX_SETTLE_MS,
+            fresh_frame_timeout_ms: DEFAULT_FRESH_FRAME_TIMEOUT_MS,
+            sliding_window_images: DEFAULT_SLIDING_WINDOW_IMAGES,
+            jpeg_quality: DEFAULT_JPEG_QUALITY,
+            omni_image_interval_ms: DEFAULT_OMNI_IMAGE_INTERVAL_MS,
+            max_cua_turns: DEFAULT_MAX_CUA_TURNS,
+            json_logs: false,
+            bridge_sidecar_url: None,
+            trace_dir: None,
+            trace_max_sessions: DEFAULT_TRACE_MAX_SESSIONS,
+        };
+        let (server_addr, _backend, server_task) = spawn_ephemeral_server(ant_cfg).await.unwrap();
+        let executor = Arc::new(RecordingActionExecutor::default());
+        let sim = SkyBridgeSimClient::connect(
+            SimConnectOptions {
+                base_url: format!("http://{server_addr}"),
+                ..SimConnectOptions::default()
+            },
+            executor.clone(),
+        )
+        .await
+        .unwrap();
+
+        let rgb = vec![64u8; 640 * 360 * 3];
+        sim.send_video_frame_rgb24(640, 360, &rgb, None)
+            .await
+            .unwrap();
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        sim.send_text_prompt("Click center via Claude").await.unwrap();
+
+        let mut task_done = false;
+        for i in 0..40 {
+            tokio::time::sleep(Duration::from_millis(30)).await;
+            let rgb_next = vec![(70 + (i % 8)) as u8; 640 * 360 * 3];
+            let _ = sim.send_video_frame_rgb24(640, 360, &rgb_next, None).await;
+            let mut rx = sim.server_events_rx.lock().await;
+            while let Ok(ev) = rx.try_recv() {
+                if let ServerWireEvent::MemoryUpdate {
+                    update: Some(m), ..
+                } = ev
+                {
+                    if m.upsert_tasks.iter().any(|t| t.state == TaskState::Done) {
+                        task_done = true;
+                    }
+                }
+            }
+            if task_done {
+                break;
+            }
+        }
+        assert!(task_done, "Anthropic typed-only task must complete cleanly");
+        assert_eq!(executor.clicks.lock().unwrap()[0].1, Point { x: 320, y: 180 });
+        let _ = sim.close().await;
+        server_task.abort();
+
+        // 2. Keyless Local/Ollama provider with Norm1000 automatic coordinate rescaling (`500,500` -> `320,180` on 640x360)
+        let mock_local = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let local_addr = mock_local.local_addr().unwrap();
+        let local_turns = Arc::new(AtomicUsize::new(0));
+        let local_turns_srv = local_turns.clone();
+        let local_app = Router::new().route(
+            "/v1/chat/completions",
+            post(move |_body: axum::body::Bytes| {
+                let local_turns_srv = local_turns_srv.clone();
+                async move {
+                    let turn = local_turns_srv.fetch_add(1, Ordering::SeqCst) + 1;
+                    let items = if turn == 1 {
+                        vec![
+                            (0, "data: {\"choices\":[{\"delta\":{\"content\":\"move500,500\\nclick left\\n\"}}]}\n\n"),
+                            (0, "data: [DONE]\n\n"),
+                        ]
+                    } else {
+                        vec![
+                            (0, "data: {\"choices\":[{\"delta\":{\"content\":\"finish\\n\"}}]}\n\n"),
+                            (0, "data: [DONE]\n\n"),
+                        ]
+                    };
+                    Response::builder()
+                        .header("content-type", "text/event-stream")
+                        .body(Body::from_stream(async_stream_chunks(items)))
+                        .unwrap()
+                }
+            }),
+        );
+        tokio::spawn(async move {
+            let _ = axum::serve(mock_local, local_app).await;
+        });
+
+        let local_cfg = AgentServerConfig {
+            host: "127.0.0.1".parse().unwrap(),
+            port: 0,
+            tls_cert: None,
+            tls_key: None,
+            provider: ProviderId::Local,
+            voice_protocol: VoiceProtocol::None,
+            coordinate_space: CoordinateSpace::Auto,
+            dashscope_api_key: SecretApiKey::new(""),
+            dashscope_http_url: format!("http://{local_addr}/v1/chat/completions"),
+            dashscope_realtime_ws_url: String::new(),
+            omni_model: String::new(),
+            omni_voice: String::new(),
+            cua_model: "qwen3-vl:4b-instruct".to_owned(),
+            frame_settle_threshold: DEFAULT_FRAME_SETTLE_THRESHOLD,
+            max_settle_ms: DEFAULT_MAX_SETTLE_MS,
+            fresh_frame_timeout_ms: DEFAULT_FRESH_FRAME_TIMEOUT_MS,
+            sliding_window_images: DEFAULT_SLIDING_WINDOW_IMAGES,
+            jpeg_quality: DEFAULT_JPEG_QUALITY,
+            omni_image_interval_ms: DEFAULT_OMNI_IMAGE_INTERVAL_MS,
+            max_cua_turns: DEFAULT_MAX_CUA_TURNS,
+            json_logs: false,
+            bridge_sidecar_url: None,
+            trace_dir: None,
+            trace_max_sessions: DEFAULT_TRACE_MAX_SESSIONS,
+        };
+        let (local_srv_addr, _backend2, local_srv_task) =
+            spawn_ephemeral_server(local_cfg).await.unwrap();
+        let executor2 = Arc::new(RecordingActionExecutor::default());
+        let sim2 = SkyBridgeSimClient::connect(
+            SimConnectOptions {
+                base_url: format!("http://{local_srv_addr}"),
+                ..SimConnectOptions::default()
+            },
+            executor2.clone(),
+        )
+        .await
+        .unwrap();
+
+        sim2.send_video_frame_rgb24(640, 360, &rgb, None)
+            .await
+            .unwrap();
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        sim2.send_text_prompt("Click center via local qwen3-vl")
+            .await
+            .unwrap();
+
+        let mut local_done = false;
+        for i in 0..40 {
+            tokio::time::sleep(Duration::from_millis(30)).await;
+            let rgb_next = vec![(80 + (i % 8)) as u8; 640 * 360 * 3];
+            let _ = sim2.send_video_frame_rgb24(640, 360, &rgb_next, None).await;
+            let mut rx = sim2.server_events_rx.lock().await;
+            while let Ok(ev) = rx.try_recv() {
+                if let ServerWireEvent::MemoryUpdate {
+                    update: Some(m), ..
+                } = ev
+                {
+                    if m.upsert_tasks.iter().any(|t| t.state == TaskState::Done) {
+                        local_done = true;
+                    }
+                }
+            }
+            if local_done {
+                break;
+            }
+        }
+        assert!(local_done, "Keyless local qwen3-vl task must complete cleanly");
+        assert_eq!(
+            executor2.clicks.lock().unwrap()[0].1,
+            Point { x: 320, y: 180 },
+            "norm1000 (500,500) must auto-rescale to (320,180) on 640x360"
+        );
+        let _ = sim2.close().await;
+        local_srv_task.abort();
     }
 }

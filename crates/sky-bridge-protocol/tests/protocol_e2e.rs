@@ -1173,3 +1173,48 @@ fn test_hold_mouse_button_compiles_to_computer_drag_and_nested_symbolic_hotkeys(
     );
     Ok(())
 }
+
+#[test]
+fn test_cold_typed_offer_video_ssrc_and_embedded_submission_id() -> Result<()> {
+    let real_sdp = concat!(
+        "v=0\r\n",
+        "m=audio 52490 UDP/TLS/RTP/SAVPF 111\r\n",
+        "a=ssrc:1016616449 cname:abc\r\n",
+        "m=video 9 UDP/TLS/RTP/SAVPF 98 99\r\n",
+        "a=rtpmap:98 H264/90000\r\n",
+        "a=ssrc-group:FID 394467570 3714021304\r\n",
+        "a=ssrc:394467570 cname:abc\r\n",
+        "a=ssrc:3714021304 cname:abc\r\n",
+        "m=application 9 UDP/DTLS/SCTP webrtc-datachannel\r\n"
+    );
+    assert_eq!(
+        sky_bridge_protocol::webrtc_peer::parse_offer_video_ssrc(real_sdp),
+        Some(394467570)
+    );
+
+    let no_fid_sdp = "v=0\r\nm=audio 9 UDP/TLS/RTP/SAVPF 111\r\na=ssrc:111 cname:a\r\nm=video 9 UDP/TLS/RTP/SAVPF 98\r\na=ssrc:222 cname:a\r\n";
+    assert_eq!(
+        sky_bridge_protocol::webrtc_peer::parse_offer_video_ssrc(no_fid_sdp),
+        Some(222)
+    );
+
+    let audio_only = "v=0\r\nm=audio 9 UDP/TLS/RTP/SAVPF 111\r\na=ssrc:111 cname:a\r\n";
+    assert_eq!(
+        sky_bridge_protocol::webrtc_peer::parse_offer_video_ssrc(audio_only),
+        None
+    );
+
+    let input_val = serde_json::json!([
+        {
+            "content": [{"text": "open chrome", "type": "input_text"}],
+            "role": "user",
+            "submission_id": "2CC666CC-70C1-4AE2-8222-F9C3BA9A0618",
+            "type": "message"
+        }
+    ]);
+    assert_eq!(
+        sky_bridge_protocol::events::extract_input_submission_id(&input_val).as_deref(),
+        Some("2CC666CC-70C1-4AE2-8222-F9C3BA9A0618")
+    );
+    Ok(())
+}

@@ -14,16 +14,20 @@ async fn main() -> Result<()> {
     info!(
         bind_addr = %config.bind_addr(),
         tls_enabled = config.tls_cert.is_some(),
+        provider = config.provider.as_str(),
+        voice_protocol = config.voice_protocol.as_str(),
+        coord_space = ?config.resolved_coord_space(),
         omni_model = %config.omni_model,
         omni_voice = %config.omni_voice,
         cua_model = %config.cua_model,
+        cua_http_url = %config.cua_http_url(),
         sliding_window_images = config.sliding_window_images,
         max_settle_ms = config.max_settle_ms,
         frame_settle_threshold = config.frame_settle_threshold,
         bridge_sidecar_url = ?config.bridge_sidecar_url,
         trace_dir = ?config.trace_dir,
         trace_max_sessions = config.trace_max_sessions,
-        "starting pure omni-deepseek-cascade Agent Server"
+        "starting SkyBridge multi-provider Demo Agent Server"
     );
 
     run_server(config).await

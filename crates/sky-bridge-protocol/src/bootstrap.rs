@@ -381,7 +381,30 @@ async fn handle_webrtc_signaling(
         }
     }
 
-    let envelope: BootstrapOfferEnvelope = match serde_json::from_slice(&body) {
+    let raw_val: serde_json::Value = match serde_json::from_slice(&body) {
+        Ok(v) => v,
+        Err(e) => {
+            let key_summary = summarize_json_keys(&body);
+            warn!(
+                path = %uri.path(),
+                body_bytes = body.len(),
+                error = %e,
+                %key_summary,
+                "Failed parsing Skydive bootstrap offer JSON"
+            );
+            return error_response(
+                StatusCode::BAD_REQUEST,
+                "invalid_json",
+                format!("Invalid Skydive bootstrap offer JSON: {e}"),
+            );
+        }
+    };
+    let embedded_input_submission_id = raw_val
+        .get("session")
+        .and_then(|s| s.get("input"))
+        .and_then(crate::events::extract_input_submission_id);
+
+    let envelope: BootstrapOfferEnvelope = match serde_json::from_value(raw_val) {
         Ok(env) => env,
         Err(e) => {
             let key_summary = summarize_json_keys(&body);
@@ -426,10 +449,13 @@ async fn handle_webrtc_signaling(
     }
 
     let offer_sdp = envelope.transport.sdp;
-    let offer_meta = BootstrapSessionOffer::from_wire(
+    let mut offer_meta = BootstrapSessionOffer::from_wire(
         envelope.session,
         envelope.transport.instant_connect,
     );
+    if offer_meta.submission_id.is_none() {
+        offer_meta.submission_id = embedded_input_submission_id;
+    }
     let instant_connect = offer_meta.instant_connect;
     let has_history = offer_meta.history.is_some();
     let checkpoint_rev = offer_meta.state_checkpoint.as_ref().map(|c| c.revision);
@@ -438,6 +464,7 @@ async fn handle_webrtc_signaling(
         .input
         .as_ref()
         .is_some_and(|items| !items.is_empty());
+    let has_submission_id = offer_meta.submission_id.is_some();
 
     info!(
         path = %uri.path(),
@@ -447,6 +474,7 @@ async fn handle_webrtc_signaling(
         ?checkpoint_rev,
         ?snapshot_rev,
         has_initial_input,
+        has_submission_id,
         reasoning_effort = %offer_meta.reasoning_effort,
         "Accepted Skydive bootstrap offer; negotiating WebRTC SDP"
     );

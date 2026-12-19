@@ -1,8 +1,8 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicU8, Ordering};
 use std::sync::{Arc, Mutex as StdMutex, OnceLock};
-use std::time::Duration;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use anyhow::{anyhow, bail, Context, Result};
 use bytes::Bytes;
@@ -29,6 +29,7 @@ use webrtc::rtp_transceiver::rtp_codec::{
     RTCRtpCodecCapability, RTCRtpCodecParameters, RTPCodecType,
 };
 use webrtc::rtp_transceiver::RTCPFeedback;
+use webrtc::rtcp::payload_feedbacks::full_intra_request::{FirEntry, FullIntraRequest};
 use webrtc::rtcp::payload_feedbacks::picture_loss_indication::PictureLossIndication;
 use webrtc::track::track_local::track_local_static_sample::TrackLocalStaticSample;
 use webrtc::track::track_local::TrackLocal;
@@ -70,7 +71,58 @@ pub(crate) struct SessionInner {
     pub(crate) tts_resampler: StdMutex<Mono24kToStereo48kResampler>,
     pub(crate) pc: Arc<RTCPeerConnection>,
     pub(crate) remote_video_ssrc: AtomicU32,
+    pub(crate) fir_seq: AtomicU8,
     pub(crate) closed: AtomicBool,
+}
+
+const NTP_UNIX_EPOCH_OFFSET_MS: i64 = 2_208_988_800_000;
+
+fn current_ntp_ms() -> i64 {
+    let unix_ms = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis() as i64)
+        .unwrap_or(0);
+    unix_ms.saturating_add(NTP_UNIX_EPOCH_OFFSET_MS)
+}
+
+/// Extract the remote client's primary video media SSRC from its SDP Offer (`m=video` section).
+/// Prefers the first SSRC of `a=ssrc-group:FID <media_ssrc> <rtx_ssrc>` (RFC 4588) and falls back
+/// to the first `a=ssrc:<ssrc>` line under `m=video`. This lets the server emit RTCP PLI/FIR
+/// before the first inbound video RTP packet arrives (since `webrtc-rs` only fires `on_track`
+/// after receiving the first RTP packet).
+pub fn parse_offer_video_ssrc(offer_sdp: &str) -> Option<u32> {
+    let mut in_video = false;
+    let mut fallback_ssrc: Option<u32> = None;
+    for raw_line in offer_sdp.lines() {
+        let line = raw_line.trim();
+        if line.starts_with("m=") {
+            in_video = line.starts_with("m=video ");
+            continue;
+        }
+        if !in_video {
+            continue;
+        }
+        if let Some(rest) = line.strip_prefix("a=ssrc-group:FID ") {
+            if let Some(first) = rest.split_whitespace().next() {
+                if let Ok(ssrc) = first.parse::<u32>() {
+                    if ssrc != 0 {
+                        return Some(ssrc);
+                    }
+                }
+            }
+        } else if fallback_ssrc.is_none() {
+            if let Some(rest) = line.strip_prefix("a=ssrc:") {
+                if let Some(first) = rest.split_whitespace().next() {
+                    if let Ok(ssrc) = first.parse::<u32>() {
+                        if ssrc != 0 {
+                            fallback_ssrc = Some(ssrc);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    fallback_ssrc
 }
 
 impl SessionInner {
@@ -214,21 +266,46 @@ impl SessionInner {
                 sender_ssrc: 0,
                 media_ssrc: ssrc,
             };
-            let _ = self.pc.write_rtcp(&[Box::new(pli)]).await;
+            let fir_seq = self.fir_seq.fetch_add(1, Ordering::Relaxed);
+            let fir = FullIntraRequest {
+                sender_ssrc: 0,
+                media_ssrc: ssrc,
+                fir: vec![FirEntry {
+                    ssrc,
+                    sequence_number: fir_seq,
+                }],
+            };
+            if let Err(err) = self
+                .pc
+                .write_rtcp(&[Box::new(pli), Box::new(fir)])
+                .await
+            {
+                debug!(
+                    session_id = %self.session_id,
+                    ssrc,
+                    error = %err,
+                    "write_rtcp(PLI+FIR) failed"
+                );
+            }
         }
     }
 
     /// Trigger screen capture (`_inspectorAccess`) + H.264 IDR keyframe on typed-only or static
-    /// `Skydive.app` sessions via both RTCP `PictureLossIndication` (`PLI`) and DataChannel `computer.inspect`.
+    /// `Skydive.app` sessions via both RTCP `PLI`+`FIR` and DataChannel `computer.inspect`.
     pub(crate) async fn request_screen_inspect(&self) -> Result<()> {
         self.send_rtcp_pli().await;
         if self.closed.load(Ordering::Acquire) {
             return Ok(());
         }
         self.wait_dc_open().await?;
+        let ntp_ms = self
+            .frames
+            .latest_fresh()
+            .map(|f| f.capture_ntp_ms)
+            .unwrap_or_else(current_ntp_ms);
         let update = CommandUpdate::Ready {
             command_id: format!("cmd_inspect_{}", &Uuid::new_v4().simple().to_string()[..8]),
-            input_video_capture_ntp_ms: None,
+            input_video_capture_ntp_ms: Some(ntp_ms),
             command: CommandPayload::Inspect {},
         };
         let _ = self.send_command_updates(vec![update], false).await?;
@@ -764,6 +841,7 @@ pub async fn accept_webrtc_session(
         offer_meta.state_checkpoint.as_ref().map(|c| c.revision),
     );
 
+    let initial_video_ssrc = parse_offer_video_ssrc(&offer_sdp).unwrap_or(0);
     let tts_queue = Arc::new(StdMutex::new(VecDeque::<i16>::with_capacity(48_000 * 4)));
     let inner = Arc::new(SessionInner {
         session_id: session_id.clone(),
@@ -780,7 +858,8 @@ pub async fn accept_webrtc_session(
         tts_pcm48k_stereo: Arc::clone(&tts_queue),
         tts_resampler: StdMutex::new(Mono24kToStereo48kResampler::new()),
         pc: Arc::clone(&pc),
-        remote_video_ssrc: AtomicU32::new(0),
+        remote_video_ssrc: AtomicU32::new(initial_video_ssrc),
+        fir_seq: AtomicU8::new(1),
         closed: AtomicBool::new(false),
     });
 
@@ -827,6 +906,11 @@ pub async fn accept_webrtc_session(
             let handler_s = Arc::clone(&handler_state);
             Box::pin(async move {
                 info!(session_id = %inner_s.session_id, ?state, "WebRTC PeerConnection state changed");
+                if state == RTCPeerConnectionState::Connected
+                    && inner_s.frames.latest_unfiltered().is_none()
+                {
+                    inner_s.send_rtcp_pli().await;
+                }
                 if matches!(
                     state,
                     RTCPeerConnectionState::Closed
@@ -874,6 +958,9 @@ pub async fn accept_webrtc_session(
                 );
                 inner_o.dc_open.store(true, Ordering::Release);
                 inner_o.dc_open_notify.notify_waiters();
+                if inner_o.frames.latest_unfiltered().is_none() {
+                    inner_o.send_rtcp_pli().await;
+                }
                 if let Err(e) = handler_o.on_event(ClientEvent::SessionReady).await {
                     warn!(session_id = %inner_o.session_id, error = %e, "on_event(SessionReady) error");
                 }

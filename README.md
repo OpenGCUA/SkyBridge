@@ -15,7 +15,7 @@
 
 [![Download SkyBridge for macOS](https://img.shields.io/badge/DOWNLOAD-SKYBRIDGE%20FOR%20MACOS-000000?style=for-the-badge&logo=apple&logoColor=white&labelColor=555555)](https://github.com/OpenGCUA/SkyBridge/releases/latest)
 
-[**Install**](#install) · [Demo](#demo) · [Screenshots](#screenshots) · [Architecture](#architecture) · [Custom Server](#custom-server) · [License](#license)
+[**Install**](#install) · [Demo](#demo) · [Screenshots](#screenshots) · [Server Kit](#server-kit) · [Architecture](#architecture) · [License](#license)
 
 <br>
 
@@ -25,12 +25,15 @@
 
 <br>
 
-**Point `Skydive.app` at any Computer-Use Agent server you run. One click back to official.**
+**Use `Skydive.app` with any Computer-Use Agent you want — and flip back to official OpenAI in one click.**
 
-**SkyBridge** routes `Skydive.app` to any custom `HTTP + WebRTC` agent server—local or remote, zero binary patching. It bundles a macOS menu bar switcher (`SkyBridge.app`, English / 中文), a reusable Rust protocol & server SDK, a native Trajectory Inspector (`⌘H`), and a Quick-Start reference demo server.
+SkyBridge gives you two things out of the box:
+
+- **🔀 One-Click Switch (`SkyBridge.app`)** — A clean macOS menu bar app (English / 中文) that connects `Skydive.app` to any custom agent running locally or on your server with a single toggle, and switches straight back to official OpenAI anytime. Includes a built-in **Quick-Start Demo Server**.
+- **🧩 Agent Server Kit (`server-kit`)** — A simple toolkit that lets you plug your own Computer-Use Agent into `Skydive.app` as an agent server.
 
 > [!NOTE]
-> Independent MIT open-source project, not affiliated with or endorsed by OpenAI. Does not distribute or patch `Skydive.app`.
+> Independent MIT open-source project, not affiliated with or endorsed by OpenAI. Does not distribute or modify `Skydive.app`.
 
 <a name="install"></a>
 
@@ -44,9 +47,9 @@
 [![Download SkyBridge for macOS](https://img.shields.io/badge/DOWNLOAD-SKYBRIDGE%20FOR%20MACOS-000000?style=for-the-badge&logo=apple&logoColor=white&labelColor=555555)](https://github.com/OpenGCUA/SkyBridge/releases/latest)
 
 1. Open the downloaded `.dmg`, drag **SkyBridge.app** into `/Applications`, and launch it.
-2. Click the menu bar icon → **One-Click Setup** (one-time macOS authorization installs the local CA and lease-based route watchdog scoped strictly to `Skydive.app`).
-3. *(Optional)* Under **Demo Server**, click the key icon, paste your `DASHSCOPE_API_KEY`, and click **Save & Start**.
-4. Flip the main power toggle **ON** (Custom) or **OFF** (Official passthrough) anytime—no repeated password prompts.
+2. Complete the guided **First-Run Onboarding** checklist in the menu bar (`Skydive Ready` → one-time `System Auth` setup, scoped strictly to `Skydive.app`).
+3. *(Optional)* Want to try it immediately? Open **Demo Server**, choose any provider (**OpenAI**, **Google Gemini**, **Anthropic Claude**, **OpenRouter**, **DeepSeek**, **DashScope**, or **Local** Ollama / LM Studio / vLLM), paste your API key (no key required for Local), and click **Save & Start**.
+4. Flip the main switch **ON** (Custom Agent) or **OFF** (Official OpenAI) anytime—no repeated password prompts.
 
 <details>
 <summary><b>Build from source or run the standalone Demo Server</b></summary>
@@ -58,13 +61,18 @@ git clone https://github.com/OpenGCUA/SkyBridge.git && cd SkyBridge
 ./scripts/package_dmg.sh   # -> target/SkyBridge-0.1.0-arm64.dmg
 ```
 
-Or run the standalone demo server on any local/remote host:
+Or run the standalone multi-provider Demo Server on any local or remote machine:
 
 ```bash
-cp .env.example .env   # set DASHSCOPE_API_KEY
 cargo build --release -p omni-deepseek-cascade
-DASHSCOPE_API_KEY="sk-..." ./target/release/omni-deepseek-cascade \
-  --host 127.0.0.1 --port 8765 --trace-dir ./logs/model_traces
+
+# Supported providers: openai | gemini | anthropic | openrouter | deepseek | dashscope | local
+OPENAI_API_KEY="sk-..." ./target/release/omni-deepseek-cascade \
+  --provider openai --host 127.0.0.1 --port 8765 --trace-dir ./logs/model_traces
+
+# Or run keyless against a local Ollama / LM Studio / vLLM server:
+./target/release/omni-deepseek-cascade \
+  --provider local --host 127.0.0.1 --port 8765 --trace-dir ./logs/model_traces
 ```
 
 Verify with `curl -s http://127.0.0.1:8765/healthz`, enter `http://127.0.0.1:8765` in **SkyBridge**, and toggle **ON**.
@@ -77,15 +85,15 @@ Verify with `curl -s http://127.0.0.1:8765/healthz`, enter `http://127.0.0.1:876
 
 Voice-to-GUI transit planning on Amap (`ditu.amap.com`) and structured summary synthesis in macOS **TextEdit**, driven end-to-end through `Skydive.app` + **SkyBridge**:
 
-[![Skydive.app bridged via SkyBridge driving Chrome (Amap) and macOS TextEdit.](assets/demo-amap-transit.jpg)](assets/demo-amap-transit.mp4)
+[![Watch SkyBridge Demo — Voice-to-GUI Amap Transit & TextEdit (0:49)](assets/demo-amap-transit.jpg)](https://github.com/user-attachments/assets/f735d3bf-5297-46ba-b9f3-e99f34147c0a)
 
-[▶ Watch full demo (0:49)](assets/demo-amap-transit.mp4)
+[▶ Watch full demo with audio (0:49)](https://github.com/user-attachments/assets/f735d3bf-5297-46ba-b9f3-e99f34147c0a)
 
 <a name="screenshots"></a>
 
 ## 🖼️ Menu Bar App & Trajectory Inspector
 
-One-click Custom ↔ Official switching, preset management, built-in demo server controls, and frame-accurate trajectory replay (`⌘H`):
+One-click Custom ↔ Official switching, saved server presets, built-in multi-provider Demo Server controls, and visual step-by-step trajectory replay (`⌘H`):
 
 <table>
 <tr>
@@ -102,6 +110,19 @@ One-click Custom ↔ Official switching, preset management, built-in demo server
 
 ![SkyBridge Trajectory Inspector — frame-accurate action overlay, multimodal timeline, and per-step latency metrics.](assets/screenshot-trajectory-inspector.png)
 
+<a name="server-kit"></a>
+<a name="custom-server"></a>
+
+## 🧩 Build Your Own Agent Server (`server-kit`)
+
+Turn your own vision or multimodal model into a `Skydive.app`-compatible Computer-Use Agent server without rebuilding screen streaming, voice handling, or desktop input from scratch:
+
+1. Implement `sky_bridge_protocol::SkyBridgeAgentBackend` (per-session `SkyBridgeSessionHandler`).
+2. Wrap sessions with `sky_bridge_server_kit::AgentSessionContext` for settle-gated screen frames and live voice barge-in preemption.
+3. Mount `sky_bridge_protocol::axum_router` + `sky_bridge_server_kit::build_trace_api_router` so `⌘H` replays your trajectories automatically.
+
+Reference implementation: [`agents/omni-deepseek-cascade/src/`](agents/omni-deepseek-cascade/src/).
+
 <a name="architecture"></a>
 
 ## 🏗️ Architecture
@@ -110,26 +131,16 @@ One-click Custom ↔ Official switching, preset management, built-in demo server
 
 | Layer | Path | Role |
 | --- | --- | --- |
-| **Menu Bar App** | [`apps/SkyBridgeMenuBar/`](apps/SkyBridgeMenuBar/) | SwiftUI switcher (EN / 中文), Quick-Start key config, and Trajectory Inspector (`⌘H`). |
+| **Menu Bar App** | [`apps/SkyBridgeMenuBar/`](apps/SkyBridgeMenuBar/) | SwiftUI switcher (EN / 中文), First-Run Onboarding, multi-provider Demo Server config, and Trajectory Inspector (`⌘H`). |
 | **Local Bridge** | [`crates/sky-bridge/`](crates/sky-bridge/) | Per-app Split-TLS (`:8443`) & `SOCKS5` (`:1086`), lease-based route watchdog, SQLite vault isolation, and `CoreAudio` playout. |
 | **Protocol Layer** | [`crates/sky-bridge-protocol/`](crates/sky-bridge-protocol/) | Native `HTTP + WebRTC` signaling, H.264/Opus media pipeline, and streaming `og` action compiler. |
 | **Server Kit** | [`crates/sky-bridge-server-kit/`](crates/sky-bridge-server-kit/) | `AgentSessionContext`, adaptive frame settle gating, turn preemption, and v2 MP4/M4A trace API. |
-| **Demo Server** | [`agents/omni-deepseek-cascade/`](agents/omni-deepseek-cascade/) | Reference cascade agent (`Qwen3.8-Omni` voice + `DeepSeek-V4.1-Flash` visual CUA). |
-
-<a name="custom-server"></a>
-
-## 🔌 Plug In Your Own Agent Server
-
-1. Implement `sky_bridge_protocol::SkyBridgeAgentBackend` (per-session `SkyBridgeSessionHandler`).
-2. Wrap sessions with `sky_bridge_server_kit::AgentSessionContext` for settle-gated frames and barge-in preemption.
-3. Mount `sky_bridge_protocol::axum_router` + `sky_bridge_server_kit::build_trace_api_router` so `⌘H` replays your trajectories automatically.
-
-Reference implementation: [`agents/omni-deepseek-cascade/src/`](agents/omni-deepseek-cascade/src/).
+| **Demo Server** | [`agents/omni-deepseek-cascade/`](agents/omni-deepseek-cascade/) | Built-in multi-provider reference server (OpenAI, Gemini, Claude, OpenRouter, DeepSeek, DashScope, and Local Ollama / LM Studio / vLLM). |
 
 ## 🛡️ Safety & Cleanup
 
 - **Zero stale routes**: Route Watchdog restores `/etc/hosts` and `pf` automatically on switch-off, quit, or crash.
-- **Credential hygiene**: Local API keys use `0600` permissions and are redacted from recorded traces.
+- **Private keys stay local**: Local API keys use `0600` permissions and are redacted from recorded traces.
 - **Clean uninstall**: Click `⋯ → Full Uninstall (Remove Local CA)…` in the menu bar, then trash `SkyBridge.app`.
 
 <a name="license"></a>

@@ -418,6 +418,28 @@ where
     Ok(Some(texts))
 }
 
+/// Extract the first non-empty `submission_id` embedded inside `session.input` message objects
+/// (real `Skydive.app` cold-typed offers put `submission_id` inside `session.input[0]` rather than top-level).
+pub fn extract_input_submission_id(val: &serde_json::Value) -> Option<String> {
+    match val {
+        serde_json::Value::Array(items) => {
+            for item in items {
+                if let Some(sub) = extract_input_submission_id(item) {
+                    return Some(sub);
+                }
+            }
+            None
+        }
+        serde_json::Value::Object(map) => map
+            .get("submission_id")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string),
+        _ => None,
+    }
+}
+
 fn deserialize_flexible_string_list<'de, D>(
     deserializer: D,
 ) -> Result<Option<Vec<String>>, D::Error>

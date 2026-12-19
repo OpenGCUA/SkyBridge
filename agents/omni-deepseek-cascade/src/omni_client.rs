@@ -1,5 +1,6 @@
 use crate::config::{redact_secrets, AgentServerConfig, SecretApiKey, OMNI_VOICE};
 use crate::model_trace::SessionModelTracer;
+use crate::providers::VoiceProtocol;
 use anyhow::{bail, Context, Result};
 use async_trait::async_trait;
 use base64::Engine;
@@ -263,6 +264,7 @@ pub struct OmniClientConfig {
     pub voice: String,
     pub image_interval: Duration,
     pub tracer: Option<SessionModelTracer>,
+    pub voice_protocol: VoiceProtocol,
 }
 
 impl OmniClientConfig {
@@ -275,17 +277,18 @@ impl OmniClientConfig {
         tracer: Option<SessionModelTracer>,
     ) -> Self {
         Self {
-            ws_url: cfg.dashscope_realtime_ws_url.clone(),
-            api_key: cfg.dashscope_api_key.clone(),
+            ws_url: cfg.voice_ws_url().to_owned(),
+            api_key: cfg.api_key().clone(),
             model: cfg.omni_model.clone(),
             voice: cfg.omni_voice.clone(),
             image_interval: Duration::from_millis(cfg.omni_image_interval_ms),
             tracer,
+            voice_protocol: cfg.voice_protocol,
         }
     }
 }
 
-enum ActorCommand {
+pub(crate) enum ActorCommand {
     EnsureConnected,
     PushAudio16k(Vec<i16>),
     PushScreenJpeg { jpeg: Vec<u8>, force_interval: bool },
@@ -295,7 +298,8 @@ enum ActorCommand {
     Shutdown,
 }
 
-/// Clonable handle to a per-session `qwen3.8-omni-flash-realtime` WebSocket actor.
+/// Clonable handle to a per-session Realtime Voice+Vision WebSocket actor
+/// (supports DashScope Qwen-Omni, OpenAI Realtime, Google Gemini Live, or typed-only `None`).
 #[derive(Clone)]
 pub struct OmniRealtimeClient {
     cmd_tx: mpsc::UnboundedSender<ActorCommand>,
@@ -304,7 +308,9 @@ pub struct OmniRealtimeClient {
 
 impl OmniRealtimeClient {
     pub fn spawn(config: OmniClientConfig, bridge: Arc<dyn OmniSessionBridge>) -> Result<Self> {
-        if config.voice.eq_ignore_ascii_case("Cherry") || config.voice != OMNI_VOICE {
+        if config.voice_protocol == VoiceProtocol::DashScopeRealtime
+            && (config.voice.eq_ignore_ascii_case("Cherry") || config.voice != OMNI_VOICE)
+        {
             bail!(
                 "Invalid Qwen-Omni voice '{}': must be '{}' (Cherry triggers WS 1007)",
                 config.voice,
@@ -314,7 +320,30 @@ impl OmniRealtimeClient {
         let (cmd_tx, cmd_rx) = mpsc::unbounded_channel();
         let audio_chunks_sent = Arc::new(AtomicU64::new(0));
         let actor_counter = audio_chunks_sent.clone();
-        tokio::spawn(run_omni_actor(config, bridge, cmd_rx, actor_counter));
+        match config.voice_protocol {
+            VoiceProtocol::DashScopeRealtime => {
+                tokio::spawn(run_omni_actor(config, bridge, cmd_rx, actor_counter));
+            }
+            VoiceProtocol::OpenAiRealtime => {
+                tokio::spawn(crate::voice_realtime::run_openai_realtime_actor(
+                    config,
+                    bridge,
+                    cmd_rx,
+                    actor_counter,
+                ));
+            }
+            VoiceProtocol::GeminiLive => {
+                tokio::spawn(crate::voice_realtime::run_gemini_live_actor(
+                    config,
+                    bridge,
+                    cmd_rx,
+                    actor_counter,
+                ));
+            }
+            VoiceProtocol::None => {
+                tokio::spawn(crate::voice_realtime::run_noop_voice_actor(cmd_rx));
+            }
+        }
         Ok(Self {
             cmd_tx,
             audio_chunks_sent,
@@ -2742,6 +2771,7 @@ mod tests {
                 voice: "Tina".into(),
                 image_interval: Duration::from_millis(1000),
                 tracer: None,
+                voice_protocol: VoiceProtocol::DashScopeRealtime,
             },
             bridge.clone(),
         )

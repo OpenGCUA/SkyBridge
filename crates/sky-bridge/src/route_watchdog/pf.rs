@@ -1,11 +1,15 @@
-//! Never replace the main ruleset. The system's wildcard calls direct child
-//! anchors, and older installations may already have a dedicated rdr hook.
+//! Never replace filter, scrub, or main rulesets. The system's wildcard calls
+//! direct child anchors, and older installations may already have a dedicated
+//! rdr hook. When the live NAT table lacks a compatible rdr-anchor, only
+//! translation rules (`pfctl -N`) are restored or extended verbatim.
 use super::PF_ANCHOR;
-use anyhow::{bail, ensure, Context, Result};
+use anyhow::{anyhow, bail, ensure, Context, Result};
 use std::io::Write;
 use std::process::{Command, Stdio};
+use tracing::warn;
 
 const CHILD: &str = "com.apple/com.skybridge.local";
+const PF_CONF: &str = "/etc/pf.conf";
 
 #[cfg(test)]
 mod tests;
@@ -61,6 +65,56 @@ fn hook(table: &str) -> Result<&'static str> {
     }
 }
 
+fn ensure_hook(pf: &impl Pf) -> Result<&'static str> {
+    let mut nat = pf.run(&["-s", "nat"], None)?;
+    if let Ok(anchor) = hook(&nat) {
+        return Ok(anchor);
+    }
+
+    // Fresh macOS boots or daemons that flushed NAT may have an empty translation table
+    // even though /etc/pf.conf defines `rdr-anchor "com.apple/*"`. `-N` loads translation
+    // rules only and leaves filter/scrub/option rules untouched.
+    if nat.trim().is_empty() {
+        match pf.run(&["-N", "-f", PF_CONF], None) {
+            Ok(_) => {
+                nat = pf.run(&["-s", "nat"], None)?;
+                if let Ok(anchor) = hook(&nat) {
+                    return Ok(anchor);
+                }
+            }
+            Err(err) => {
+                warn!(%err, "failed loading PF translation rules from {PF_CONF}; falling back to dedicated rdr-anchor");
+            }
+        }
+    }
+
+    // Preserve every existing non-empty NAT/RDR rule verbatim and append our dedicated anchor.
+    let mut combined = String::new();
+    for line in nat.lines() {
+        if !line.trim().is_empty() {
+            combined.push_str(line);
+            combined.push('\n');
+        }
+    }
+    combined.push_str(&format!("rdr-anchor \"{PF_ANCHOR}\"\n"));
+
+    pf.run(&["-N", "-nf", "-"], Some(&combined))
+        .context("PF translation rules dry-run failed; system rules were left unchanged")?;
+    pf.run(&["-N", "-f", "-"], Some(&combined))
+        .context("failed installing SkyBridge rdr-anchor into PF translation table")?;
+
+    let nat_after = pf.run(&["-s", "nat"], None)?;
+    hook(&nat_after).map_err(|err| {
+        let observed: Vec<&str> = nat_after
+            .lines()
+            .map(str::trim)
+            .filter(|line| !line.is_empty())
+            .collect();
+        warn!(?observed, "PF NAT table still lacks compatible rdr-anchor after -N -f");
+        anyhow!("{err} (observed NAT lines: {})", observed.join("; "))
+    })
+}
+
 fn rules(port: u16) -> String {
     // No 'pass' shortcut: retain the system's own filtering policy.
     format!(
@@ -90,7 +144,7 @@ pub(super) struct Lease {
 impl Lease {
     pub(super) fn acquire(pf: &impl Pf, port: u16) -> Result<Self> {
         ensure!(port != 0 && port != 443, "invalid local split port");
-        let anchor = hook(&pf.run(&["-s", "nat"], None)?)?;
+        let anchor = ensure_hook(pf)?;
         let text = rules(port);
         pf.run(&["-a", anchor, "-nf", "-"], Some(&text))?;
         let response = pf.run(&["-E"], None)?;

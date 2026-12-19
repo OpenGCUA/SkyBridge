@@ -245,7 +245,7 @@ upgrade_route_watchdog() (
      /bin/launchctl bootstrap system "$LAUNCH_DAEMON_PLIST"; then
     for _ in {1..40}; do
       if [[ -S "$WATCHDOG_SOCK" ]] &&
-         printf 'STATUS\n' | /usr/bin/nc -w 1 -U "$WATCHDOG_SOCK" | /usr/bin/grep -q ' PF2$'; then
+         printf 'STATUS\n' | /usr/bin/nc -w 1 -U "$WATCHDOG_SOCK" | /usr/bin/grep -q ' PF3$'; then
         echo "Route Watchdog updated."
         exit 0
       fi

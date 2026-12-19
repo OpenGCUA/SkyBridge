@@ -11,6 +11,7 @@ use sky_bridge_agent_server::config::{
     DEFAULT_FRESH_FRAME_TIMEOUT_MS, DEFAULT_JPEG_QUALITY, DEFAULT_MAX_CUA_TURNS,
     DEFAULT_OMNI_IMAGE_INTERVAL_MS, DEFAULT_SLIDING_WINDOW_IMAGES, OMNI_MODEL, OMNI_VOICE,
 };
+use sky_bridge_agent_server::providers::{CoordinateSpace, ProviderId, VoiceProtocol};
 use sky_bridge_agent_server::spawn_ephemeral_server;
 use sky_bridge_protocol::sim_client::{
     monotonic_uptime_sec, ActionExecutor, SimConnectOptions, SkyBridgeSimClient,
@@ -799,6 +800,9 @@ async fn offline_webrtc_stateful_calculator_137x42_burst_zero_stale_context() {
         port: 0,
         tls_cert: None,
         tls_key: None,
+        provider: ProviderId::Dashscope,
+        voice_protocol: VoiceProtocol::DashScopeRealtime,
+        coordinate_space: CoordinateSpace::Auto,
         dashscope_api_key: SecretApiKey::new("offline_unit_test_key"),
         dashscope_http_url: format!("http://{llm_addr}/compatible-mode/v1/chat/completions"),
         dashscope_realtime_ws_url: "ws://127.0.0.1:9/unused".to_owned(),
@@ -903,13 +907,23 @@ fn load_live_config() -> Result<AgentServerConfig> {
         tls_cert: None,
         tls_key: None,
         env_file,
+        provider: None,
+        api_key: None,
         dashscope_api_key: None,
-        dashscope_http_url:
+        cua_base_url: None,
+        dashscope_http_url: Some(
             "https://dashscope.aliyuncs.com/compatible-mode/v1/chat/completions".to_string(),
-        dashscope_realtime_ws_url: "wss://dashscope.aliyuncs.com/api-ws/v1/realtime".to_string(),
-        omni_model: OMNI_MODEL.to_string(),
-        omni_voice: OMNI_VOICE.to_string(),
-        cua_model: CUA_MODEL.to_string(),
+        ),
+        voice_ws_url: None,
+        dashscope_realtime_ws_url: Some(
+            "wss://dashscope.aliyuncs.com/api-ws/v1/realtime".to_string(),
+        ),
+        voice_model: None,
+        omni_model: Some(OMNI_MODEL.to_string()),
+        omni_voice: Some(OMNI_VOICE.to_string()),
+        sky_bridge_cua_model: None,
+        cua_model: Some(CUA_MODEL.to_string()),
+        coordinate_space: None,
         frame_settle_threshold: 2.5,
         max_settle_ms: 60,
         fresh_frame_timeout_ms: 350,

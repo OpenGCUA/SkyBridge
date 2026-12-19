@@ -3,7 +3,7 @@
 //! `voice_frames.mp4`, `voice_mic.m4a`, `voice_tts.m4a`).
 
 use crate::config::AgentServerConfig;
-use crate::deepseek_client::{CuaFrameInput, DeepSeekTurnTelemetry};
+use crate::cua_client::{CuaFrameInput, DeepSeekTurnTelemetry};
 use serde_json::Value;
 use sky_bridge_protocol::BootstrapSessionOffer;
 use sky_bridge_server_kit::{
@@ -174,7 +174,7 @@ impl SessionModelTracer {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::deepseek_client::CuaConversationHistory;
+    use crate::cua_client::CuaConversationHistory;
     use crate::omni_client::unix_now_ms;
     use serde_json::json;
     use sky_bridge_protocol::DecodedVideoFrame;

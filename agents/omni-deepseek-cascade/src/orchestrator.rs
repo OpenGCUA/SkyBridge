@@ -1,14 +1,16 @@
 use crate::config::AgentServerConfig;
-use crate::deepseek_client::{
-    CuaConversationHistory, CuaDeltaSink, CuaFrameInput, CuaStreamOutcome, DeepSeekCuaClient,
-    DeepSeekTurnTelemetry,
+use crate::cua_client::{
+    rescale_og_line_norm1000, CuaClient, CuaConversationHistory, CuaDeltaSink, CuaFrameInput,
+    CuaStreamOutcome, DeepSeekTurnTelemetry,
 };
+use crate::deepseek_client::DeepSeekCuaClient;
 use crate::model_trace::{CuaTurnTraceRecord, SessionModelTracer};
 use crate::omni_client::{
     unix_now_ms, OmniClientConfig, OmniControlEvent, OmniRealtimeClient, OmniSessionBridge,
     ScreenNoteAction, ScreenNoteControlCall, UiResumePolicy, UiTaskControlArgs, UiTaskControlCall,
     UiTaskIntent,
 };
+use crate::providers::{ResolvedCoordSpace, VoiceProtocol};
 use anyhow::Result;
 use async_trait::async_trait;
 use sky_bridge_protocol::{
@@ -38,14 +40,14 @@ const MAX_MULTI_CLAUSE_IDLE_WAIT: Duration = Duration::from_secs(12);
 /// `sky-bridge` proxy & OS audio drivers).
 pub struct CascadeOrchestratorBackend {
     config: Arc<AgentServerConfig>,
-    deepseek: DeepSeekCuaClient,
+    cua: CuaClient,
     sampler: AdaptiveFrameSampler,
     tts_sidecar: Option<Arc<dyn TtsObserver>>,
 }
 
 impl CascadeOrchestratorBackend {
     pub fn new(config: AgentServerConfig) -> Result<Self> {
-        let deepseek = DeepSeekCuaClient::new(&config)?;
+        let cua = CuaClient::new(&config)?;
         let sampler = AdaptiveFrameSampler::new(
             config.frame_settle_threshold,
             config.max_settle_ms,
@@ -58,7 +60,7 @@ impl CascadeOrchestratorBackend {
             .map(|url| HttpSidecarTtsObserver::new(url) as Arc<dyn TtsObserver>);
         Ok(Self {
             config: Arc::new(config),
-            deepseek,
+            cua,
             sampler,
             tts_sidecar,
         })
@@ -85,7 +87,7 @@ impl SkyBridgeAgentBackend for CascadeOrchestratorBackend {
             offer,
             handle,
             self.config.clone(),
-            self.deepseek.clone(),
+            self.cua.clone(),
             self.sampler.clone(),
             self.tts_sidecar.clone(),
         )?;
@@ -93,12 +95,15 @@ impl SkyBridgeAgentBackend for CascadeOrchestratorBackend {
             stage = "session_initialized",
             unix_ms = unix_now_ms(),
             session_id = %session_id,
+            provider = self.config.provider.as_str(),
+            voice_protocol = self.config.voice_protocol.as_str(),
             omni_model = %self.config.omni_model,
             cua_model = %self.config.cua_model,
+            coord_space = ?self.config.resolved_coord_space(),
             reasoning_effort = %reasoning_effort,
             adaptive_thinking_enabled = true,
             static_thinking_hint = static_thinking,
-            "Skydive dual-model agent session initialized"
+            "Skydive multi-provider agent session initialized"
         );
         Ok(Arc::new(ArcSessionHandler(orchestrator)))
     }
@@ -161,7 +166,6 @@ struct TrackedTask {
     voice_triggered: bool,
     origin_utterance_epoch: u64,
     origin_event_id: Option<String>,
-    history: CuaConversationHistory,
     pending_subgoals: VecDeque<QueuedSubGoal>,
     trailing_readout_note: Option<String>,
     last_turn_ntp_ms: Option<i64>,
@@ -177,6 +181,9 @@ struct OrchestratorState {
     active_run: Option<ActiveCuaRun>,
     pre_ttft_verify_cancel: Option<(CancellationToken, Arc<AtomicBool>)>,
     current_task: Option<TrackedTask>,
+    /// Persistent GUI subagent conversation history shared across all `ui_task_control` and
+    /// `TextPrompt` tasks within the same WebRTC session so visual context is never lost.
+    cua_history: Option<CuaConversationHistory>,
     user_currently_speaking: bool,
     utterance_settled: bool,
     utterance_epoch: u64,
@@ -188,9 +195,12 @@ struct OrchestratorState {
     next_telemetry_frame_id: u64,
     turn_telemetries: Vec<DeepSeekTurnTelemetry>,
     turn_peer_errors: Vec<String>,
+    /// Observed upper-bound clock offset `(mac_capture_ntp_ms - server_unix_ms)` derived from
+    /// incoming `STIME\x03` video frames. Used to compute exact post-execution Mac NTP causal fences.
+    mac_ntp_offset_ms: Option<i64>,
 }
 
-/// Per-session orchestrator bridging WebRTC events, `OmniRealtimeClient`, `DeepSeekCuaClient`,
+/// Per-session orchestrator bridging WebRTC events, `OmniRealtimeClient`, `CuaClient`,
 /// native `Skydive.app` floating screen notes + `SkydiveNotesWindow`, and Bridge speaker playout.
 pub struct SessionOrchestrator {
     session_id: String,
@@ -202,7 +212,7 @@ pub struct SessionOrchestrator {
     default_text1_size: f64,
     handle: SessionHandle,
     config: Arc<AgentServerConfig>,
-    deepseek: DeepSeekCuaClient,
+    cua: CuaClient,
     sampler: AdaptiveFrameSampler,
     tts_sidecar: Option<Arc<dyn TtsObserver>>,
     tracer: Option<SessionModelTracer>,
@@ -253,7 +263,7 @@ impl SessionOrchestrator {
         offer: BootstrapSessionOffer,
         handle: SessionHandle,
         config: Arc<AgentServerConfig>,
-        deepseek: DeepSeekCuaClient,
+        cua: CuaClient,
         sampler: AdaptiveFrameSampler,
         tts_sidecar: Option<Arc<dyn TtsObserver>>,
     ) -> Result<Arc<Self>> {
@@ -286,7 +296,7 @@ impl SessionOrchestrator {
             default_text1_size,
             handle,
             config: config.clone(),
-            deepseek,
+            cua,
             sampler,
             tts_sidecar,
             tracer: tracer.clone(),
@@ -299,6 +309,7 @@ impl SessionOrchestrator {
                 active_run: None,
                 pre_ttft_verify_cancel: None,
                 current_task: None,
+                cua_history: None,
                 user_currently_speaking: false,
                 utterance_settled: true,
                 utterance_epoch: 1,
@@ -310,6 +321,7 @@ impl SessionOrchestrator {
                 next_telemetry_frame_id: 1,
                 turn_telemetries: Vec::new(),
                 turn_peer_errors: Vec::new(),
+                mac_ntp_offset_ms: None,
             }),
         });
 
@@ -482,21 +494,41 @@ impl SessionOrchestrator {
             .update_cursor_label(HUD_STATUS_LABEL_ID, Some(&title))
             .await;
 
-        let mut history = CuaConversationHistory::new(
-            trimmed_goal.clone(),
-            completion_criteria,
-            exact_text,
-            self.config.sliding_window_images,
-        );
-        history.set_authoritative_transcript(authoritative_transcript);
-        history.set_session_context(self.session_context.clone());
-        history.set_enabled_symbolic_hotkeys(self.enabled_symbolic_hotkeys.clone());
-
         let cancel = CancellationToken::new();
         let (epoch, clear_prev_auto_note) = {
             let mut st = self.state.lock().await;
             if let Some(prev) = st.active_run.take() {
                 prev.cancel.cancel();
+            }
+            let prev_outcome = match st.current_task.as_ref().map(|t| t.lifecycle) {
+                Some(TrackedTaskLifecycle::Completed) => "completed",
+                Some(TrackedTaskLifecycle::Cancelled) => "cancelled",
+                Some(TrackedTaskLifecycle::Failed) => "stopped with error",
+                Some(TrackedTaskLifecycle::PausedForBargeIn)
+                | Some(TrackedTaskLifecycle::PausedExplicit) => "paused",
+                Some(TrackedTaskLifecycle::Executing) => "replaced by new instruction",
+                None => "none",
+            };
+            if let Some(existing_history) = st.cua_history.as_mut() {
+                existing_history.start_next_task_preserving_context(
+                    trimmed_goal.clone(),
+                    completion_criteria,
+                    exact_text,
+                    authoritative_transcript,
+                    prev_outcome,
+                );
+            } else {
+                let mut history = CuaConversationHistory::new(
+                    trimmed_goal.clone(),
+                    completion_criteria,
+                    exact_text,
+                    self.config.sliding_window_images,
+                );
+                history.set_authoritative_transcript(authoritative_transcript);
+                history.set_session_context(self.session_context.clone());
+                history.set_enabled_symbolic_hotkeys(self.enabled_symbolic_hotkeys.clone());
+                history.set_coord_space(self.config.resolved_coord_space());
+                st.cua_history = Some(history);
             }
             st.turn_peer_errors.clear();
             let clear_auto = std::mem::replace(&mut st.has_auto_screen_note, false);
@@ -512,7 +544,6 @@ impl SessionOrchestrator {
                 voice_triggered,
                 origin_utterance_epoch: origin_utt,
                 origin_event_id,
-                history,
                 pending_subgoals: VecDeque::new(),
                 trailing_readout_note: None,
                 last_turn_ntp_ms: None,
@@ -691,6 +722,7 @@ impl SessionOrchestrator {
         // Scale turn budget generously across multi-clause pipelines.
         let max_turns = self.config.max_cua_turns.max(8);
         let mut consecutive_empty_turns = 0usize;
+        let mut consecutive_parse_error_turns = 0usize;
         let mut consecutive_interrupted_turns = 0usize;
         let mut subgoal_turn_count = 0usize;
 
@@ -743,51 +775,64 @@ impl SessionOrchestrator {
                 if st.generation_epoch != epoch {
                     return Ok(());
                 }
-                let Some(task) = st.current_task.as_mut() else {
-                    return Ok(());
+                let mut coalesced_next: Option<QueuedSubGoal> = None;
+                let subgoal = {
+                    let Some(task) = st.current_task.as_mut() else {
+                        return Ok(());
+                    };
+                    if task.lifecycle != TrackedTaskLifecycle::Executing {
+                        return Ok(());
+                    }
+
+                    // Intermediate Verification Coalescing (#106 fix):
+                    // When an action sub-goal finishes (`subgoal_turn_count > 0`) and `pending_subgoals`
+                    // ALREADY has a queued `Append` clause waiting, skip the standalone intermediate
+                    // `is_verification` turn and advance directly to the coalesced `Append` sub-goal
+                    // on the fresh settled post-action frame (verifying once at the end of the task)!
+                    if subgoal_turn_count > 0 && !task.pending_subgoals.is_empty() {
+                        let coalesced = drain_and_coalesce_subgoals(&mut task.pending_subgoals);
+                        info!(
+                            stage = "cua_subgoal_dequeued",
+                            unix_ms = unix_now_ms(),
+                            session_id = %self.session_id,
+                            task_id = task.task_id,
+                            skipped_intermediate_verify = true,
+                            coalesced_subgoal = %coalesced.goal,
+                            "skipping intermediate standalone verification and advancing directly to coalesced sub-goal"
+                        );
+                        task.active_call_id = Some(coalesced.call_id.clone());
+                        task.active_subgoal = coalesced.goal.clone();
+                        task.last_turn_ntp_ms = None;
+                        subgoal_turn_count = 0;
+                        consecutive_empty_turns = 0;
+                        consecutive_parse_error_turns = 0;
+                        coalesced_next = Some(coalesced);
+                    }
+                    task.active_subgoal.clone()
                 };
-                if task.lifecycle != TrackedTaskLifecycle::Executing {
-                    return Ok(());
+                if let Some(coalesced) = coalesced_next {
+                    if let Some(history) = st.cua_history.as_mut() {
+                        history.advance_to_subgoal(
+                            coalesced.goal,
+                            coalesced.completion_criteria,
+                            coalesced.exact_text,
+                            coalesced.authoritative_transcript,
+                        );
+                    }
                 }
 
-                // Intermediate Verification Coalescing (#106 fix):
-                // When an action sub-goal finishes (`subgoal_turn_count > 0`) and `pending_subgoals`
-                // ALREADY has a queued `Append` clause waiting, skip the standalone intermediate
-                // `is_verification` turn and advance directly to the coalesced `Append` sub-goal
-                // on the fresh settled post-action frame (verifying once at the end of the task)!
-                if subgoal_turn_count > 0 && !task.pending_subgoals.is_empty() {
-                    let coalesced = drain_and_coalesce_subgoals(&mut task.pending_subgoals);
-                    info!(
-                        stage = "cua_subgoal_dequeued",
-                        unix_ms = unix_now_ms(),
-                        session_id = %self.session_id,
-                        task_id = task.task_id,
-                        skipped_intermediate_verify = true,
-                        coalesced_subgoal = %coalesced.goal,
-                        "skipping intermediate standalone verification and advancing directly to coalesced sub-goal"
-                    );
-                    task.active_call_id = Some(coalesced.call_id);
-                    task.active_subgoal = coalesced.goal.clone();
-                    task.history.advance_to_subgoal(
-                        coalesced.goal,
-                        coalesced.completion_criteria,
-                        coalesced.exact_text,
-                        coalesced.authoritative_transcript,
-                    );
-                    task.last_turn_ntp_ms = None;
-                    subgoal_turn_count = 0;
-                    consecutive_empty_turns = 0;
-                }
-
-                let subgoal = task.active_subgoal.clone();
                 let is_verify = subgoal_turn_count > 0;
                 let enable_thinking = DeepSeekCuaClient::select_adaptive_thinking(
                     &self.reasoning_effort,
                     &subgoal,
                     is_verify,
                 );
-                let idx = task.history.next_turn_index();
-                let (p, u, m) = task.history.build_messages(&cua_frame);
+                let history = st
+                    .cua_history
+                    .as_ref()
+                    .expect("cua_history initialized in start_or_replace_cua_task");
+                let idx = history.next_turn_index();
+                let (p, u, m) = history.build_messages(&cua_frame);
                 st.turn_peer_errors.clear();
 
                 let (tc, guard) = if is_verify {
@@ -805,7 +850,7 @@ impl SessionOrchestrator {
 
             let turn_started_unix_ms = unix_now_ms();
             let trace_req_body = self.tracer.as_ref().map(|_| {
-                self.deepseek
+                self.cua
                     .build_request_body_with_thinking(messages.clone(), turn_enable_thinking)
             });
 
@@ -815,25 +860,30 @@ impl SessionOrchestrator {
                 session_id = %self.session_id,
                 task_id,
                 turn = turn_index,
+                provider = self.config.provider.as_str(),
+                cua_model = self.cua.model(),
                 subgoal = %current_subgoal,
                 enable_thinking = turn_enable_thinking,
                 is_verification,
                 wait_fresh_ms = round2(sampled.wait_fresh_ms),
                 settle_ms = round2(sampled.settle_ms),
                 capture_ntp_ms = cua_frame.capture_ntp_ms,
-                "starting DeepSeek-V4.1 visual turn"
+                "starting visual CUA turn"
             );
 
             let mut streamer = self
                 .handle
                 .new_og_turn_streamer(sampled.frame.capture_ntp_ms);
-            let mut delta_sink = LiveOgStreamerSink {
-                streamer: &mut streamer,
+            let mut delta_sink = LiveOgStreamerSink::new(
+                &mut streamer,
                 pre_ttft_guard,
-            };
+                self.config.resolved_coord_space(),
+                cua_frame.width,
+                cua_frame.height,
+            );
 
             let stream_outcome = self
-                .deepseek
+                .cua
                 .stream_turn_with_thinking(
                     turn_index,
                     &cua_frame,
@@ -861,7 +911,7 @@ impl SessionOrchestrator {
                             turn_index,
                             subgoal: current_subgoal.clone(),
                             is_verification,
-                            endpoint_url: self.deepseek.endpoint_url().to_owned(),
+                            endpoint_url: self.cua.endpoint_url().to_owned(),
                             frame: cua_frame.clone(),
                             current_data_url: data_url.clone(),
                             request_body: req_body,
@@ -890,7 +940,7 @@ impl SessionOrchestrator {
                             turn_index,
                             subgoal: current_subgoal.clone(),
                             is_verification,
-                            endpoint_url: self.deepseek.endpoint_url().to_owned(),
+                            endpoint_url: self.cua.endpoint_url().to_owned(),
                             frame: cua_frame.clone(),
                             current_data_url: data_url.clone(),
                             request_body: req_body,
@@ -931,7 +981,7 @@ impl SessionOrchestrator {
                         epoch,
                         turn = turn_index,
                         elapsed_ms = telemetry.total_ms,
-                        "DeepSeek CUA stream preempted cleanly"
+                        "CUA stream preempted cleanly"
                     );
                     let _ = self.handle.abort_in_flight().await;
                     return Ok(());
@@ -945,7 +995,7 @@ impl SessionOrchestrator {
                         task_id,
                         turn = turn_index,
                         raw_content = %raw_content,
-                        "DeepSeek-V4.1 raw og output"
+                        "CUA raw og output"
                     );
                     (raw_content, telemetry)
                 }
@@ -956,13 +1006,16 @@ impl SessionOrchestrator {
                 return Ok(());
             }
 
+            delta_sink.flush().await?;
+            let og_parse_errors = delta_sink.take_parse_errors();
             let summary = streamer
                 .finish_with_timeout(Duration::from_secs(10))
                 .await?;
-            let turn_peer_errors = {
+            let mut turn_peer_errors = {
                 let mut st = self.state.lock().await;
                 std::mem::take(&mut st.turn_peer_errors)
             };
+            turn_peer_errors.extend(og_parse_errors.iter().cloned());
 
             let stream_span_ms = telemetry
                 .ttft_ms
@@ -1006,7 +1059,7 @@ impl SessionOrchestrator {
                         turn_index,
                         subgoal: current_subgoal.clone(),
                         is_verification,
-                        endpoint_url: self.deepseek.endpoint_url().to_owned(),
+                        endpoint_url: self.cua.endpoint_url().to_owned(),
                         frame: cua_frame.clone(),
                         current_data_url: data_url.clone(),
                         request_body: req_body,
@@ -1051,14 +1104,16 @@ impl SessionOrchestrator {
                         return Ok(());
                     }
                     if let Some(task) = st.current_task.as_mut() {
-                        task.history.record_completed_turn(
+                        task.last_turn_ntp_ms = Some(post_nack_ntp_ms);
+                    }
+                    if let Some(history) = st.cua_history.as_mut() {
+                        history.record_completed_turn(
                             &cua_frame,
                             user_prompt,
                             data_url,
                             raw_content,
                             "interrupted by transient physical user input; re-observe fresh screen and retry".to_owned(),
                         );
-                        task.last_turn_ntp_ms = Some(post_nack_ntp_ms);
                     }
                 }
                 tokio::select! {
@@ -1070,7 +1125,10 @@ impl SessionOrchestrator {
             consecutive_interrupted_turns = 0;
 
             // Current sub-goal visually verified on post-action (or already-complete) screenshot!
-            if summary.model_signaled_finish && summary.emitted_commands == 0 {
+            if summary.model_signaled_finish
+                && summary.emitted_commands == 0
+                && og_parse_errors.is_empty()
+            {
                 if let (Some(tracer), Some(req_body)) =
                     (self.tracer.as_ref(), trace_req_body.clone())
                 {
@@ -1080,7 +1138,7 @@ impl SessionOrchestrator {
                         turn_index,
                         subgoal: current_subgoal.clone(),
                         is_verification,
-                        endpoint_url: self.deepseek.endpoint_url().to_owned(),
+                        endpoint_url: self.cua.endpoint_url().to_owned(),
                         frame: cua_frame.clone(),
                         current_data_url: data_url.clone(),
                         request_body: req_body,
@@ -1097,6 +1155,7 @@ impl SessionOrchestrator {
                 {
                     SubGoalTransition::NextSubGoalReady => {
                         consecutive_empty_turns = 0;
+                        consecutive_parse_error_turns = 0;
                         subgoal_turn_count = 0;
                         continue;
                     }
@@ -1111,6 +1170,63 @@ impl SessionOrchestrator {
             }
 
             if summary.emitted_commands == 0 {
+                if !og_parse_errors.is_empty() {
+                    let outcome_desc = format!(
+                        "0 commands executed [OgParseError: {} — output ONLY valid newline-delimited og DSL commands]",
+                        og_parse_errors.join(" | ")
+                    );
+                    if let (Some(tracer), Some(req_body)) =
+                        (self.tracer.as_ref(), trace_req_body.clone())
+                    {
+                        tracer.record_cua_turn(CuaTurnTraceRecord {
+                            unix_ms: turn_started_unix_ms,
+                            task_id,
+                            turn_index,
+                            subgoal: current_subgoal.clone(),
+                            is_verification,
+                            endpoint_url: self.cua.endpoint_url().to_owned(),
+                            frame: cua_frame.clone(),
+                            current_data_url: data_url.clone(),
+                            request_body: req_body,
+                            status: "completed".to_owned(),
+                            raw_response_content: raw_content.clone(),
+                            telemetry: Some(telemetry.clone()),
+                            client_execution_outcome: outcome_desc.clone(),
+                            peer_errors: turn_peer_errors,
+                        });
+                    }
+                    {
+                        let mut st = self.state.lock().await;
+                        if st.generation_epoch != epoch {
+                            return Ok(());
+                        }
+                        if let Some(task) = st.current_task.as_mut() {
+                            task.last_turn_ntp_ms = None;
+                        }
+                        if let Some(history) = st.cua_history.as_mut() {
+                            history.record_completed_turn(
+                                &cua_frame,
+                                user_prompt,
+                                data_url,
+                                raw_content,
+                                outcome_desc,
+                            );
+                        }
+                    }
+                    consecutive_parse_error_turns += 1;
+                    if consecutive_parse_error_turns >= 3 {
+                        self.fail_task_if_current(
+                            epoch,
+                            &format!(
+                                "repeated invalid og command output ({})",
+                                og_parse_errors.join(" | ")
+                            ),
+                        )
+                        .await;
+                        return Ok(());
+                    }
+                    continue;
+                }
                 if let (Some(tracer), Some(req_body)) =
                     (self.tracer.as_ref(), trace_req_body.clone())
                 {
@@ -1120,7 +1236,7 @@ impl SessionOrchestrator {
                         turn_index,
                         subgoal: current_subgoal.clone(),
                         is_verification,
-                        endpoint_url: self.deepseek.endpoint_url().to_owned(),
+                        endpoint_url: self.cua.endpoint_url().to_owned(),
                         frame: cua_frame.clone(),
                         current_data_url: data_url.clone(),
                         request_body: req_body,
@@ -1145,6 +1261,7 @@ impl SessionOrchestrator {
                     {
                         SubGoalTransition::NextSubGoalReady => {
                             consecutive_empty_turns = 0;
+                            consecutive_parse_error_turns = 0;
                             subgoal_turn_count = 0;
                             continue;
                         }
@@ -1158,6 +1275,7 @@ impl SessionOrchestrator {
                 continue;
             }
             consecutive_empty_turns = 0;
+            consecutive_parse_error_turns = 0;
             subgoal_turn_count += 1;
 
             let mut outcome_desc =
@@ -1175,7 +1293,7 @@ impl SessionOrchestrator {
                     turn_index,
                     subgoal: current_subgoal.clone(),
                     is_verification,
-                    endpoint_url: self.deepseek.endpoint_url().to_owned(),
+                    endpoint_url: self.cua.endpoint_url().to_owned(),
                     frame: cua_frame.clone(),
                     current_data_url: data_url.clone(),
                     request_body: req_body,
@@ -1188,18 +1306,40 @@ impl SessionOrchestrator {
             }
             let (turn_has_annotations, turn_note_lines) =
                 inspect_og_annotations_and_notes(&raw_content);
-            // Advance watermark past any pre-execution H.264 frames buffered during LLM generation
-            // so Turn k+1 awaits a frame genuinely captured AFTER `computer.command.results`!
-            let post_exec_ntp_ms = self
+            // Causal Post-Execution NTP Fence:
+            // Compute the Mac NTP timestamp when execution ACTUALLY finished on the client
+            // (`server_unix_ms + mac_ntp_offset_ms + render_margin_ms`), so Turn k+1 NEVER
+            // consumes pre-completion H.264 frames still in flight in the WebRTC pipeline.
+            let latest_frame_ntp = self
                 .handle
                 .latest_frame_unfiltered()
-                .map(|f| f.capture_ntp_ms.max(cua_frame.capture_ntp_ms))
+                .map(|f| f.capture_ntp_ms)
                 .unwrap_or(cua_frame.capture_ntp_ms);
+            let render_margin_ms = post_action_render_margin_ms(&raw_content);
+            let exec_done_unix_ms = unix_now_ms() as i64;
             {
                 let mut st = self.state.lock().await;
                 if st.generation_epoch != epoch {
                     return Ok(());
                 }
+                let post_exec_ntp_ms = compute_post_exec_causal_ntp_ms(
+                    cua_frame.capture_ntp_ms,
+                    latest_frame_ntp,
+                    st.mac_ntp_offset_ms,
+                    exec_done_unix_ms,
+                    render_margin_ms,
+                );
+                debug!(
+                    session_id = %self.session_id,
+                    task_id,
+                    turn = turn_index,
+                    latest_frame_ntp,
+                    mac_ntp_offset_ms = ?st.mac_ntp_offset_ms,
+                    render_margin_ms,
+                    post_exec_ntp_ms,
+                    advanced_past_latest_ms = post_exec_ntp_ms.saturating_sub(latest_frame_ntp),
+                    "computed STIME causal post-execution frame fence"
+                );
                 if let Some(task) = st.current_task.as_mut() {
                     if turn_has_annotations {
                         task.emitted_custom_annotations = true;
@@ -1209,16 +1349,18 @@ impl SessionOrchestrator {
                             task.extracted_note_lines.push(nl);
                         }
                     }
-                    task.history.record_completed_turn(
+                    task.last_turn_ntp_ms = Some(post_exec_ntp_ms);
+                } else {
+                    return Ok(());
+                }
+                if let Some(history) = st.cua_history.as_mut() {
+                    history.record_completed_turn(
                         &cua_frame,
                         user_prompt,
                         data_url,
                         raw_content,
                         outcome_desc,
                     );
-                    task.last_turn_ntp_ms = Some(post_exec_ntp_ms);
-                } else {
-                    return Ok(());
                 }
             }
 
@@ -1349,46 +1491,54 @@ impl SessionOrchestrator {
                 let utterance_pending = st.user_currently_speaking
                     || !st.utterance_settled
                     || st.omni_tool_in_flight;
-                let Some(task) = st.current_task.as_mut() else {
-                    return SubGoalTransition::Aborted;
+                let (has_pending, voice_triggered) = {
+                    let Some(task) = st.current_task.as_ref() else {
+                        return SubGoalTransition::Aborted;
+                    };
+                    if task.lifecycle != TrackedTaskLifecycle::Executing {
+                        return SubGoalTransition::Aborted;
+                    }
+                    (!task.pending_subgoals.is_empty(), task.voice_triggered)
                 };
-                if task.lifecycle != TrackedTaskLifecycle::Executing {
-                    return SubGoalTransition::Aborted;
-                }
 
-                if !task.pending_subgoals.is_empty() {
-                    if let Some((vp, vu)) = maybe_verify_inputs.take() {
-                        task.history.record_completed_turn(
-                            verified_frame,
-                            vp,
-                            vu,
-                            "finish".to_owned(),
-                            "subgoal verified".to_owned(),
+                if has_pending {
+                    let coalesced = {
+                        let task = st.current_task.as_mut().unwrap();
+                        let coalesced = drain_and_coalesce_subgoals(&mut task.pending_subgoals);
+                        info!(
+                            stage = "cua_subgoal_dequeued",
+                            unix_ms = unix_now_ms(),
+                            session_id = %self.session_id,
+                            task_id = task.task_id,
+                            coalesced_subgoal = %coalesced.goal,
+                            "advancing warm CUA loop to coalesced appended sub-goal"
+                        );
+                        task.active_call_id = Some(coalesced.call_id.clone());
+                        task.active_subgoal = coalesced.goal.clone();
+                        task.last_turn_ntp_ms = None;
+                        coalesced
+                    };
+                    if let Some(history) = st.cua_history.as_mut() {
+                        if let Some((vp, vu)) = maybe_verify_inputs.take() {
+                            history.record_completed_turn(
+                                verified_frame,
+                                vp,
+                                vu,
+                                "finish".to_owned(),
+                                "subgoal verified".to_owned(),
+                            );
+                        }
+                        history.advance_to_subgoal(
+                            coalesced.goal,
+                            coalesced.completion_criteria,
+                            coalesced.exact_text,
+                            coalesced.authoritative_transcript,
                         );
                     }
-                    let coalesced = drain_and_coalesce_subgoals(&mut task.pending_subgoals);
-                    info!(
-                        stage = "cua_subgoal_dequeued",
-                        unix_ms = unix_now_ms(),
-                        session_id = %self.session_id,
-                        task_id = task.task_id,
-                        coalesced_subgoal = %coalesced.goal,
-                        "advancing warm CUA loop to coalesced appended sub-goal"
-                    );
-                    task.active_call_id = Some(coalesced.call_id);
-                    task.active_subgoal = coalesced.goal.clone();
-                    task.history.advance_to_subgoal(
-                        coalesced.goal,
-                        coalesced.completion_criteria,
-                        coalesced.exact_text,
-                        coalesced.authoritative_transcript,
-                    );
-                    // No mutating command executed during verification -> grab latest frame in 0.0ms!
-                    task.last_turn_ntp_ms = None;
                     return SubGoalTransition::NextSubGoalReady;
                 }
 
-                task.voice_triggered && utterance_pending
+                voice_triggered && utterance_pending
             };
 
             if !should_wait || tokio::time::Instant::now() >= wait_deadline {
@@ -1585,6 +1735,9 @@ impl SessionOrchestrator {
     }
 
     async fn maybe_offer_omni_thumbnail(&self, frame: &DecodedVideoFrame, force_on_speech: bool) {
+        if self.config.voice_protocol == VoiceProtocol::None {
+            return;
+        }
         let should_encode = {
             let mut st = self.state.lock().await;
             if st.last_omni_thumb_ntp_ms == Some(frame.capture_ntp_ms) && !force_on_speech {
@@ -1711,8 +1864,13 @@ impl SessionOrchestrator {
             OmniControlEvent::ToolCallCompleted { call_id, args, .. } => {
                 let mut st = self.state.lock().await;
                 st.omni_tool_in_flight = false;
-                if let (Some(task), Some(final_args)) = (st.current_task.as_mut(), args) {
-                    enrich_subgoal_metadata(task, &call_id, final_args);
+                let OrchestratorState {
+                    current_task,
+                    cua_history,
+                    ..
+                } = &mut *st;
+                if let (Some(task), Some(final_args)) = (current_task.as_mut(), args) {
+                    enrich_subgoal_metadata(task, cua_history.as_mut(), &call_id, final_args);
                 }
                 drop(st);
                 self.subgoal_notify.notify_waiters();
@@ -1894,7 +2052,10 @@ impl SessionOrchestrator {
                             "Current task '{}' is {:?} on turn {}.",
                             t.title,
                             t.lifecycle,
-                            t.history.next_turn_index().saturating_sub(1)
+                            st.cua_history
+                                .as_ref()
+                                .map(|h| h.next_turn_index().saturating_sub(1))
+                                .unwrap_or(0)
                         ),
                         None => "No UI task is currently active.".to_owned(),
                     }
@@ -1969,6 +2130,14 @@ impl SessionOrchestrator {
                 self.omni().push_audio_pcm16k_mono(&samples);
             }
             ClientEvent::VideoFrame(frame) => {
+                if frame.capture_ntp_ms > 0 {
+                    let sample_offset = frame.capture_ntp_ms.saturating_sub(unix_now_ms() as i64);
+                    let mut st = self.state.lock().await;
+                    st.mac_ntp_offset_ms = Some(update_mac_ntp_offset(
+                        st.mac_ntp_offset_ms,
+                        sample_offset,
+                    ));
+                }
                 self.maybe_offer_omni_thumbnail(&frame, false).await;
             }
             ClientEvent::CommandResults { results, .. } => {
@@ -2280,7 +2449,9 @@ fn drain_and_coalesce_subgoals(queue: &mut VecDeque<QueuedSubGoal>) -> QueuedSub
     let mut first = queue.pop_front().expect("non-empty subgoal queue");
     while let Some(next) = queue.pop_front() {
         first.call_id = next.call_id;
-        if !first.goal.contains(&next.goal) {
+        if next.goal.contains(&first.goal) {
+            first.goal = next.goal;
+        } else if !first.goal.contains(&next.goal) {
             first.goal = format!("{}，然后 {}", first.goal, next.goal);
         }
         if let Some(nc) = next.completion_criteria {
@@ -2301,10 +2472,16 @@ fn drain_and_coalesce_subgoals(queue: &mut VecDeque<QueuedSubGoal>) -> QueuedSub
     first
 }
 
-fn enrich_subgoal_metadata(task: &mut TrackedTask, call_id: &str, final_args: UiTaskControlArgs) {
+fn enrich_subgoal_metadata(
+    task: &mut TrackedTask,
+    cua_history: Option<&mut CuaConversationHistory>,
+    call_id: &str,
+    final_args: UiTaskControlArgs,
+) {
     if task.active_call_id.as_deref() == Some(call_id) {
-        task.history
-            .enrich_pending_metadata(final_args.completion_criteria, final_args.exact_text);
+        if let Some(history) = cua_history {
+            history.enrich_pending_metadata(final_args.completion_criteria, final_args.exact_text);
+        }
         return;
     }
     for queued in &mut task.pending_subgoals {
@@ -2343,9 +2520,373 @@ impl SkyBridgeSessionHandler for ArcSessionHandler {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum OgLineSanitizeMode {
+    /// Inspecting leading characters of a new line to detect model-specific wrappers
+    /// (inline backticks `` `move624,580` ``, markdown fences ```` ``` ````, `<tool_call>` / `</tool_call>`).
+    LineStart,
+    /// Normal line: stream bytes immediately to `OgTurnStreamer` with zero buffering.
+    PassThrough,
+    /// Line opened with a single backtick `` ` ``: stream live while stripping a matching trailing `` ` ``.
+    PassThroughStripBacktick,
+    /// Wrapper-only line (e.g. ```` ```og ```` or `<tool_call>`): drop until `\n`.
+    DropUntilNewline,
+}
+
+/// Agent-side streaming sanitizer that strips LLM formatting artifacts (inline backticks, markdown
+/// fences, `<tool_call>` / `</tool_call>` tags, leading `og ` prefix) BEFORE handing clean `og`
+/// commands to `sky-bridge-protocol`'s `OgTurnStreamer`.
+struct AgentOgDeltaSanitizer {
+    mode: OgLineSanitizeMode,
+    lead_buf: String,
+    held_trailing_backtick: bool,
+}
+
+impl AgentOgDeltaSanitizer {
+    fn new() -> Self {
+        Self {
+            mode: OgLineSanitizeMode::LineStart,
+            lead_buf: String::new(),
+            held_trailing_backtick: false,
+        }
+    }
+
+    fn push(&mut self, delta: &str) -> String {
+        let mut out = String::with_capacity(delta.len());
+        for ch in delta.chars() {
+            self.push_char(ch, &mut out);
+        }
+        out
+    }
+
+    fn finish(&mut self) -> String {
+        let mut out = String::new();
+        match self.mode {
+            OgLineSanitizeMode::LineStart => {
+                let pending = std::mem::take(&mut self.lead_buf);
+                let trimmed = pending.trim();
+                if !trimmed.is_empty() && !is_drop_wrapper_line(trimmed) {
+                    if let Some(inner) = strip_surrounding_single_backticks(trimmed) {
+                        out.push_str(inner);
+                    } else {
+                        out.push_str(&pending);
+                    }
+                }
+            }
+            OgLineSanitizeMode::PassThroughStripBacktick => {
+                self.held_trailing_backtick = false;
+            }
+            OgLineSanitizeMode::PassThrough | OgLineSanitizeMode::DropUntilNewline => {}
+        }
+        self.mode = OgLineSanitizeMode::LineStart;
+        out
+    }
+
+    fn push_char(&mut self, ch: char, out: &mut String) {
+        match self.mode {
+            OgLineSanitizeMode::DropUntilNewline => {
+                if ch == '\n' {
+                    self.mode = OgLineSanitizeMode::LineStart;
+                }
+            }
+            OgLineSanitizeMode::PassThrough => {
+                out.push(ch);
+                if ch == '\n' {
+                    self.mode = OgLineSanitizeMode::LineStart;
+                }
+            }
+            OgLineSanitizeMode::PassThroughStripBacktick => {
+                if ch == '\n' {
+                    self.held_trailing_backtick = false;
+                    out.push('\n');
+                    self.mode = OgLineSanitizeMode::LineStart;
+                } else if ch == '\r' {
+                } else if ch == '`' {
+                    if self.held_trailing_backtick {
+                        out.push('`');
+                    }
+                    self.held_trailing_backtick = true;
+                } else {
+                    if self.held_trailing_backtick {
+                        out.push('`');
+                        self.held_trailing_backtick = false;
+                    }
+                    out.push(ch);
+                }
+            }
+            OgLineSanitizeMode::LineStart => {
+                if ch == '\n' {
+                    let pending = std::mem::take(&mut self.lead_buf);
+                    let trimmed = pending.trim();
+                    if !trimmed.is_empty() && !is_drop_wrapper_line(trimmed) {
+                        if let Some(inner) = strip_surrounding_single_backticks(trimmed) {
+                            out.push_str(inner);
+                        } else {
+                            out.push_str(&pending);
+                        }
+                        out.push('\n');
+                    }
+                    return;
+                }
+
+                self.lead_buf.push(ch);
+                let trimmed = self.lead_buf.trim_start();
+                if trimmed.is_empty() {
+                    return;
+                }
+
+                if trimmed.starts_with("```") {
+                    self.lead_buf.clear();
+                    self.mode = OgLineSanitizeMode::DropUntilNewline;
+                    return;
+                }
+                if trimmed == "`" || trimmed == "``" {
+                    return;
+                }
+                if let Some(after_bt) = trimmed.strip_prefix('`') {
+                    let rest = after_bt.to_owned();
+                    self.lead_buf.clear();
+                    self.mode = OgLineSanitizeMode::PassThroughStripBacktick;
+                    for c in rest.chars() {
+                        self.push_char(c, out);
+                    }
+                    return;
+                }
+
+                const DROP_TAGS: &[&str] = &["<tool_call>", "</tool_call>", "</function>"];
+                let lower = trimmed.to_ascii_lowercase();
+                if DROP_TAGS.iter().any(|tag| lower == *tag) || lower.starts_with("<function=") {
+                    self.lead_buf.clear();
+                    self.mode = OgLineSanitizeMode::DropUntilNewline;
+                    return;
+                }
+                if DROP_TAGS.iter().any(|tag| tag.starts_with(&lower))
+                    || "<function=".starts_with(&lower)
+                {
+                    return;
+                }
+
+                if "text".starts_with(&lower)
+                    || (lower.starts_with("text") && lower[4..].chars().all(char::is_whitespace))
+                {
+                    return;
+                }
+
+                if lower == "o" || lower == "og" {
+                    return;
+                }
+                if lower == "og " || lower == "og\t" {
+                    self.lead_buf.clear();
+                    return;
+                }
+
+                out.push_str(&self.lead_buf);
+                self.lead_buf.clear();
+                self.mode = OgLineSanitizeMode::PassThrough;
+            }
+        }
+    }
+}
+
+fn is_drop_wrapper_line(trimmed: &str) -> bool {
+    let lower = trimmed.to_ascii_lowercase();
+    lower.starts_with("```")
+        || lower == "<tool_call>"
+        || lower == "</tool_call>"
+        || lower.starts_with("<function=")
+        || lower == "</function>"
+        || lower == "text"
+        || lower == "og"
+}
+
+fn strip_surrounding_single_backticks(trimmed: &str) -> Option<&str> {
+    let inner = trimmed.strip_prefix('`')?.strip_suffix('`')?;
+    if inner.starts_with('`') || inner.trim().is_empty() {
+        None
+    } else {
+        Some(inner.trim())
+    }
+}
+
+fn is_live_typing_candidate(line: &str) -> bool {
+    let trimmed_start = line.trim_start_matches([' ', '\t']);
+    let rest = if let Some(r) = trimmed_start.strip_prefix("text ") {
+        r
+    } else if let Some(r) = trimmed_start.strip_prefix("computer.text ") {
+        r
+    } else if let Some(r) = trimmed_start.strip_prefix("type ") {
+        r
+    } else {
+        return false;
+    };
+    !rest.is_empty() && !rest.starts_with('"')
+}
+
+/// Agent-server-side streaming `og` sanitizer + coordinate rescaler + per-line parse fault-tolerance filter:
+/// - Streams unquoted `text ...` payloads incrementally with zero added buffering for 3-phase `LiveTyping`.
+/// - Rescales `0..1000` normalized coordinates to `frame_width x frame_height` when `Norm1000` is active.
+/// - Validates each completed non-typing `og` line on `\n` via `sky_bridge_protocol::compile_og_line`.
+/// - Auto-emits `release\n` on turn end if a model left a modifier (`hold ...`) open.
+struct ResilientOgDeltaFilter {
+    sanitizer: AgentOgDeltaSanitizer,
+    coord_space: ResolvedCoordSpace,
+    frame_width: u32,
+    frame_height: u32,
+    current_line: String,
+    live_typing_active: bool,
+    held_modifier_open: bool,
+    parse_errors: Vec<String>,
+}
+
+impl ResilientOgDeltaFilter {
+    fn new(coord_space: ResolvedCoordSpace, frame_width: u32, frame_height: u32) -> Self {
+        Self {
+            sanitizer: AgentOgDeltaSanitizer::new(),
+            coord_space,
+            frame_width,
+            frame_height,
+            current_line: String::new(),
+            live_typing_active: false,
+            held_modifier_open: false,
+            parse_errors: Vec::new(),
+        }
+    }
+
+    fn push(&mut self, delta: &str) -> String {
+        let cleaned = self.sanitizer.push(delta);
+        if cleaned.is_empty() {
+            return String::new();
+        }
+        let mut out = String::with_capacity(cleaned.len());
+        self.push_cleaned(&cleaned, &mut out);
+        out
+    }
+
+    fn finish(&mut self) -> String {
+        let tail = self.sanitizer.finish();
+        let mut out = String::with_capacity(tail.len() + 10);
+        if !tail.is_empty() {
+            self.push_cleaned(&tail, &mut out);
+        }
+        if self.live_typing_active || !self.current_line.is_empty() {
+            self.push_cleaned("\n", &mut out);
+        }
+        if self.held_modifier_open {
+            self.held_modifier_open = false;
+            out.push_str("release\n");
+        }
+        out
+    }
+
+    fn take_parse_errors(&mut self) -> Vec<String> {
+        std::mem::take(&mut self.parse_errors)
+    }
+
+    fn push_cleaned(&mut self, cleaned: &str, out: &mut String) {
+        let mut remaining = cleaned;
+        while !remaining.is_empty() {
+            if let Some(nl_pos) = remaining.find('\n') {
+                let seg = &remaining[..nl_pos];
+                remaining = &remaining[nl_pos + 1..];
+                if self.live_typing_active {
+                    out.push_str(seg);
+                    out.push('\n');
+                    self.current_line.clear();
+                    self.live_typing_active = false;
+                } else {
+                    self.current_line.push_str(seg);
+                    let mut raw_line = std::mem::take(&mut self.current_line);
+                    if raw_line.ends_with('\r') {
+                        raw_line.pop();
+                    }
+                    if self.coord_space == ResolvedCoordSpace::Norm1000 {
+                        raw_line = rescale_og_line_norm1000(
+                            &raw_line,
+                            self.frame_width,
+                            self.frame_height,
+                        );
+                    }
+                    match sky_bridge_protocol::compile_og_line(&raw_line) {
+                        Ok(_) => {
+                            let first_kw = raw_line
+                                .trim()
+                                .split_whitespace()
+                                .next()
+                                .unwrap_or("")
+                                .to_ascii_lowercase();
+                            if first_kw == "hold" {
+                                self.held_modifier_open = true;
+                            } else if first_kw == "release" {
+                                self.held_modifier_open = false;
+                            }
+                            out.push_str(&raw_line);
+                            out.push('\n');
+                        }
+                        Err(err) => {
+                            let trimmed = raw_line.trim();
+                            warn!(
+                                raw_line = %trimmed,
+                                %err,
+                                "dropping malformed og line in agent server and recording feedback for next turn"
+                            );
+                            if self.parse_errors.len() < 6 {
+                                self.parse_errors.push(format!(
+                                    "ignored malformed og line {trimmed:?} ({err})"
+                                ));
+                            }
+                        }
+                    }
+                }
+            } else {
+                let seg = remaining;
+                remaining = "";
+                if self.live_typing_active {
+                    out.push_str(seg);
+                } else {
+                    self.current_line.push_str(seg);
+                    if is_live_typing_candidate(&self.current_line) {
+                        self.live_typing_active = true;
+                        let head = std::mem::take(&mut self.current_line);
+                        out.push_str(&head);
+                    }
+                }
+            }
+        }
+    }
+}
+
 struct LiveOgStreamerSink<'a> {
     streamer: &'a mut OgTurnStreamer,
     pre_ttft_guard: Option<(Arc<AtomicBool>, CancellationToken)>,
+    filter: ResilientOgDeltaFilter,
+}
+
+impl<'a> LiveOgStreamerSink<'a> {
+    fn new(
+        streamer: &'a mut OgTurnStreamer,
+        pre_ttft_guard: Option<(Arc<AtomicBool>, CancellationToken)>,
+        coord_space: ResolvedCoordSpace,
+        frame_width: u32,
+        frame_height: u32,
+    ) -> Self {
+        Self {
+            streamer,
+            pre_ttft_guard,
+            filter: ResilientOgDeltaFilter::new(coord_space, frame_width, frame_height),
+        }
+    }
+
+    async fn flush(&mut self) -> Result<()> {
+        let tail = self.filter.finish();
+        if !tail.is_empty() {
+            let _ = self.streamer.push_delta(&tail).await?;
+        }
+        Ok(())
+    }
+
+    fn take_parse_errors(&mut self) -> Vec<String> {
+        self.filter.take_parse_errors()
+    }
 }
 
 #[async_trait]
@@ -2359,7 +2900,10 @@ impl CuaDeltaSink for LiveOgStreamerSink<'_> {
                 return Ok(());
             }
         }
-        let _ = self.streamer.push_delta(delta).await?;
+        let forwarded = self.filter.push(delta);
+        if !forwarded.is_empty() {
+            let _ = self.streamer.push_delta(&forwarded).await?;
+        }
         Ok(())
     }
 }
@@ -2498,6 +3042,69 @@ fn inspect_og_annotations_and_notes(raw_content: &str) -> (bool, Vec<String>) {
     (has_annotations, notes)
 }
 
+/// Track the tightest upper-bound estimate of `(mac_capture_ntp_ms - server_unix_ms)`.
+fn update_mac_ntp_offset(prev: Option<i64>, sample_offset: i64) -> i64 {
+    match prev {
+        None => sample_offset,
+        Some(old) if (sample_offset - old).abs() > 5_000 => sample_offset,
+        Some(old) => old.max(sample_offset),
+    }
+}
+
+/// Action-aware post-execution render margin (milliseconds) added to the Mac NTP causal fence.
+fn post_action_render_margin_ms(raw_og_commands: &str) -> i64 {
+    let mut has_text_or_return = false;
+    let mut has_mutating = false;
+    for raw_line in raw_og_commands.lines() {
+        let line = raw_line.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        let lower = line.to_ascii_lowercase();
+        if lower.starts_with("text ")
+            || lower == "press return"
+            || lower == "press enter"
+            || lower.starts_with("hotkey ")
+        {
+            has_text_or_return = true;
+            has_mutating = true;
+        } else if lower.starts_with("click ")
+            || lower == "double_click"
+            || lower.starts_with("press ")
+            || lower.starts_with("scroll ")
+            || lower.starts_with("drag ")
+        {
+            has_mutating = true;
+        }
+    }
+    if has_text_or_return {
+        160
+    } else if has_mutating {
+        80
+    } else {
+        0
+    }
+}
+
+/// Compute the causal Mac NTP frame watermark for Turn `k+1`.
+fn compute_post_exec_causal_ntp_ms(
+    turn_frame_ntp_ms: i64,
+    latest_frame_ntp_ms: i64,
+    mac_ntp_offset_ms: Option<i64>,
+    exec_done_unix_ms: i64,
+    render_margin_ms: i64,
+) -> i64 {
+    let base = latest_frame_ntp_ms.max(turn_frame_ntp_ms);
+    match mac_ntp_offset_ms {
+        Some(offset) => base.max(
+            exec_done_unix_ms
+                .saturating_add(offset)
+                .saturating_add(render_margin_ms),
+        ),
+        None => base,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2559,5 +3166,72 @@ mod tests {
         );
         assert!(has_ann);
         assert_eq!(lines, vec!["答案：137 × 42 = 5,754"]);
+    }
+
+    #[test]
+    fn stime_causal_post_exec_fence_advances_past_inflight_video_lag() {
+        let true_offset = 2_208_988_800_000i64;
+        let off1 = update_mac_ntp_offset(None, true_offset - 90);
+        let off2 = update_mac_ntp_offset(Some(off1), true_offset - 50);
+        let off3 = update_mac_ntp_offset(Some(off2), true_offset - 110);
+        assert_eq!(off3, true_offset - 50);
+
+        let margin =
+            post_action_render_margin_ms("move400,310\nclick left\ntext 2048\npress Return");
+        assert_eq!(margin, 160);
+        let fence = compute_post_exec_causal_ntp_ms(
+            true_offset + 9_500,
+            true_offset + 9_880,
+            Some(off3),
+            10_000,
+            margin,
+        );
+        assert_eq!(fence, true_offset + 10_110);
+    }
+
+    #[test]
+    fn agent_og_delta_sanitizer_strips_backticks_fences_and_tool_call_tags_preserving_text() {
+        let raw = "<tool_call>\n<function=move400,300>\n```og\nOg\nog move624,580\n`click left`\ntext\ntext echo `hello` world\n```\n</function>\n</tool_call>\n`finish`";
+        let mut s = AgentOgDeltaSanitizer::new();
+        let mut out = String::new();
+        for ch in raw.chars() {
+            let mut buf = [0u8; 4];
+            out.push_str(&s.push(ch.encode_utf8(&mut buf)));
+        }
+        out.push_str(&s.finish());
+        assert_eq!(
+            out,
+            "move624,580\nclick left\ntext echo `hello` world\nfinish"
+        );
+    }
+
+    #[test]
+    fn resilient_og_delta_filter_streams_live_typing_rescales_norm1000_and_releases_modifiers() {
+        let mut f = ResilientOgDeltaFilter::new(ResolvedCoordSpace::Pixels, 1000, 600);
+
+        assert_eq!(f.push("text"), "");
+        assert_eq!(f.push(" "), "");
+        assert_eq!(f.push("杭"), "text 杭");
+        assert_eq!(f.push("州"), "州");
+        assert_eq!(f.push("东站\n"), "东站\n");
+
+        assert_eq!(
+            f.push("press Return\nbogus_action 123\ntext\nhold command\nclick left\n"),
+            "press Return\nhold command\nclick left\n"
+        );
+        assert_eq!(f.push("I finished typing the route."), "");
+        // Unreleased `hold command` is automatically closed with `release\n` on finish()!
+        assert_eq!(f.finish(), "release\n");
+
+        let errs = f.take_parse_errors();
+        assert_eq!(errs.len(), 2);
+        assert!(errs[0].contains("bogus_action 123"));
+        assert!(errs[1].contains("I finished typing the route."));
+
+        // Norm1000 coordinate rescaling inside filter
+        let mut nf = ResilientOgDeltaFilter::new(ResolvedCoordSpace::Norm1000, 1200, 800);
+        assert_eq!(nf.push("move500,250\nclick left\n"), "move600,200\nclick left\n");
+        assert_eq!(nf.finish(), "");
+        assert!(nf.take_parse_errors().is_empty());
     }
 }

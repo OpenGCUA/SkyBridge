@@ -9,6 +9,36 @@ struct BridgePreset: Codable, Identifiable, Equatable {
     let url: String
 }
 
+struct ManagedAgentProviderPreset: Codable, Identifiable, Equatable {
+    let id: String
+    let name: String
+    let key_env: String
+    let key_required: Bool
+    let key_configured: Bool
+    let key_hint: String?
+    let key_help_url: String?
+    let voice_supported: Bool
+    let default_voice_model: String?
+    let default_cua_model: String
+    let default_base_url: String
+    let custom_base_url_supported: Bool
+
+    static let dashscopeFallback = ManagedAgentProviderPreset(
+        id: "dashscope",
+        name: "DashScope (Qwen Omni + DeepSeek)",
+        key_env: "DASHSCOPE_API_KEY",
+        key_required: true,
+        key_configured: false,
+        key_hint: nil,
+        key_help_url: "https://bailian.console.aliyun.com/?apiKey=1",
+        voice_supported: true,
+        default_voice_model: "qwen3.8-omni-flash-realtime",
+        default_cua_model: "deepseek-v4.1-flash-1214",
+        default_base_url: "https://dashscope.aliyuncs.com/compatible-mode/v1/chat/completions",
+        custom_base_url_supported: true
+    )
+}
+
 struct BridgeStatusResponse: Codable {
     let ok: Bool
     let mode: String
@@ -25,15 +55,22 @@ struct BridgeStatusResponse: Codable {
     let watchdog_update_required: Bool?
     let cert_trusted: Bool?
     let boot_route_daemon_installed: Bool?
-    let local_audio_enabled: Bool
-    let audio_device_name: String
+    let local_audio_enabled: Bool?
+    let audio_device_name: String?
     let intercepted_connections: UInt64
     let passthrough_connections: UInt64
     let managed_local_agent_available: Bool
     let managed_local_agent_running: Bool
     let managed_local_agent_key_configured: Bool?
     let managed_local_agent_key_hint: String?
+    let managed_local_agent_ready_to_start: Bool?
     let managed_local_agent_log_path: String?
+    let managed_local_agent_provider: String?
+    let managed_local_agent_cua_model: String?
+    let managed_local_agent_voice_model: String?
+    let managed_local_agent_base_url: String?
+    let managed_local_agent_voice_supported: Bool?
+    let managed_local_agent_providers: [ManagedAgentProviderPreset]?
     let trace_dir: String
     let trajectory_count: Int?
 
@@ -51,10 +88,37 @@ final class BridgeViewModel: ObservableObject {
     @Published var isSwitching: Bool = false
     @Published var isRunningBootstrap: Bool = false
     @Published var loginItemEnabled: Bool = false
+    @Published var selectedDemoProviderId: String = "dashscope"
     @Published var demoApiKeyDraft: String = ""
+    @Published var demoCuaModelDraft: String = ""
+    @Published var demoVoiceModelDraft: String = ""
+    @Published var demoBaseUrlDraft: String = ""
     @Published var showDemoKeyEditor: Bool = false
+    @Published var showDemoAdvancedOptions: Bool = false
     @Published var isUpdatingDemoAgent: Bool = false
     @Published var bannerMessage: String?
+
+    // First-Run Onboarding state
+    private static let onboardingCompletedKey = "SkyBridgeOnboardingCompleted"
+    private static let onboardingChatGPTSignedInKey = "SkyBridgeOnboardingChatGPTSignedIn"
+    private static let onboardingSkydiveReadyKey = "SkyBridgeOnboardingSkydiveReady"
+
+    @Published var onboardingCompleted: Bool
+    @Published var showOnboardingManually: Bool = false
+    @Published var chatGPTInstalled: Bool = false
+    @Published var skydiveInstalled: Bool = false
+    @Published var chatGPTAppPath: String? = nil
+    @Published var skydiveAppPath: String? = nil
+    @Published var chatGPTSignedInChecked: Bool {
+        didSet {
+            UserDefaults.standard.set(chatGPTSignedInChecked, forKey: Self.onboardingChatGPTSignedInKey)
+        }
+    }
+    @Published var skydivePermissionsChecked: Bool {
+        didSet {
+            UserDefaults.standard.set(skydivePermissionsChecked, forKey: Self.onboardingSkydiveReadyKey)
+        }
+    }
 
     let trajectoryStore: TrajectoryStore
     let adminBaseURL: String
@@ -62,13 +126,28 @@ final class BridgeViewModel: ObservableObject {
 
     private var timer: Timer?
     private var didSyncInitialURL = false
+    private var didSyncInitialDemoConfig = false
     private var didAttemptAutoLaunch = false
     private var didReportInitialStatus = false
+    private var pendingOnboardingFallback = false
+    private let hadStoredOnboardingPreference: Bool
     private var ownedBridgeProcess: Process?
     var onInitialStatusLoaded: ((BridgeStatusResponse) -> Void)?
+    var onInitialOnboardingFallback: (() -> Void)?
+    var onEnsureControlWindowVisible: (() -> Void)?
 
     init() {
         ProcessInfo.processInfo.disableAutomaticTermination("SkyBridge Menu Bar Utility")
+        let defaults = UserDefaults.standard
+        let storedPrefExists = (defaults.object(forKey: Self.onboardingCompletedKey) != nil)
+        self.hadStoredOnboardingPreference = storedPrefExists
+        self.onboardingCompleted = defaults.bool(forKey: Self.onboardingCompletedKey)
+        self.chatGPTSignedInChecked = defaults.bool(forKey: Self.onboardingChatGPTSignedInKey)
+        self.skydivePermissionsChecked = defaults.bool(forKey: Self.onboardingSkydiveReadyKey)
+        if CommandLine.arguments.contains("--show-onboarding") {
+            self.showOnboardingManually = true
+        }
+
         let detectedRepo = ProcessInfo.processInfo.environment["SKY_BRIDGE_REPO_ROOT"]
             ?? Self.detectRepoRoot()
         self.repoRoot = detectedRepo
@@ -81,6 +160,7 @@ final class BridgeViewModel: ObservableObject {
             adminBaseURL: self.adminBaseURL
         )
         self.loginItemEnabled = Self.queryLoginItemEnabled()
+        refreshInstalledApps()
         startPolling()
     }
 
@@ -197,14 +277,158 @@ final class BridgeViewModel: ObservableObject {
             await refreshStatus()
             if !bridgeOnline && !didAttemptAutoLaunch {
                 didAttemptAutoLaunch = true
-                launchLocalBridgeDaemon(silentIfMissing: true)
+                let launched = launchLocalBridgeDaemon(silentIfMissing: true)
+                if launched {
+                    // Wait for the daemon startup window (~2s) before deciding whether to open onboarding,
+                    // avoiding a brief window flash for already-authorized upgrading users.
+                    for _ in 0..<8 {
+                        try? await Task.sleep(nanoseconds: 250_000_000)
+                        await refreshStatus()
+                        if bridgeOnline { break }
+                    }
+                }
+            }
+            if !didReportInitialStatus && shouldDisplayOnboarding {
+                if let fallback = onInitialOnboardingFallback {
+                    fallback()
+                } else {
+                    pendingOnboardingFallback = true
+                }
             }
         }
         timer = Timer.scheduledTimer(withTimeInterval: 2.0, repeats: true) { [weak self] _ in
             guard let self else { return }
             Task { @MainActor in
                 await self.refreshStatus()
+                if self.shouldDisplayOnboarding {
+                    self.refreshInstalledApps()
+                }
             }
+        }
+    }
+
+    func consumePendingOnboardingFallbackIfNeeded() -> Bool {
+        guard pendingOnboardingFallback, !didReportInitialStatus, shouldDisplayOnboarding else {
+            return false
+        }
+        pendingOnboardingFallback = false
+        return true
+    }
+
+    // MARK: - Onboarding Helpers & State
+
+    var shouldDisplayOnboarding: Bool {
+        !onboardingCompleted || showOnboardingManually
+    }
+
+    var isLocalCATrusted: Bool {
+        bridgeOnline && (status?.cert_trusted == true)
+    }
+
+    var isRouteWatchdogReady: Bool {
+        guard bridgeOnline, let st = status else { return false }
+        let ready = st.route_watchdog_ready ?? st.system_route_installed
+        return ready && (st.watchdog_update_required != true)
+    }
+
+    var isSystemAuthorizationReady: Bool {
+        isLocalCATrusted && isRouteWatchdogReady
+    }
+
+    var isStep1Complete: Bool {
+        chatGPTSignedInChecked && skydivePermissionsChecked
+    }
+
+    var isStep2Complete: Bool {
+        isSystemAuthorizationReady
+    }
+
+    var canCompleteOnboarding: Bool {
+        isStep1Complete && isStep2Complete
+    }
+
+    var completedOnboardingStepCount: Int {
+        (isStep1Complete ? 1 : 0) + (isStep2Complete ? 1 : 0)
+    }
+
+    func refreshInstalledApps() {
+        let fm = FileManager.default
+        let home = NSHomeDirectory()
+
+        let chatGPTCandidates = [
+            "/Applications/ChatGPT.app",
+            "\(home)/Applications/ChatGPT.app"
+        ]
+        var detectedChatGPT = chatGPTCandidates.first(where: { fm.fileExists(atPath: $0) })
+        if detectedChatGPT == nil,
+           let bundleURL = NSWorkspace.shared.urlForApplication(withBundleIdentifier: "com.openai.chat") {
+            detectedChatGPT = bundleURL.path
+        }
+        chatGPTAppPath = detectedChatGPT
+        chatGPTInstalled = (detectedChatGPT != nil)
+
+        let skydiveCandidates = [
+            "/Applications/Skydive.app",
+            "\(home)/Applications/Skydive.app",
+            "\(home)/.codex/skydive/Skydive.app"
+        ]
+        let detectedSkydive = skydiveCandidates.first(where: { fm.fileExists(atPath: $0) })
+        skydiveAppPath = detectedSkydive
+        skydiveInstalled = (detectedSkydive != nil)
+    }
+
+    func openChatGPTAppOrDownload() {
+        refreshInstalledApps()
+        if let path = chatGPTAppPath {
+            NSWorkspace.shared.open(URL(fileURLWithPath: path))
+        } else if let url = URL(string: "https://chatgpt.com/download") {
+            NSWorkspace.shared.open(url)
+        }
+    }
+
+    func openPrivacySecuritySettings() {
+        if let url = URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy") {
+            NSWorkspace.shared.open(url)
+        }
+    }
+
+    func completeOnboarding() {
+        onboardingCompleted = true
+        showOnboardingManually = false
+        UserDefaults.standard.set(true, forKey: Self.onboardingCompletedKey)
+    }
+
+    func reopenOnboarding() {
+        refreshInstalledApps()
+        showOnboardingManually = true
+        onEnsureControlWindowVisible?()
+    }
+
+    func dismissManualOnboarding() {
+        if onboardingCompleted {
+            showOnboardingManually = false
+        }
+    }
+
+    func resetOnboardingState() {
+        onboardingCompleted = false
+        chatGPTSignedInChecked = false
+        skydivePermissionsChecked = false
+        showOnboardingManually = false
+        let defaults = UserDefaults.standard
+        defaults.removeObject(forKey: Self.onboardingCompletedKey)
+        defaults.removeObject(forKey: Self.onboardingChatGPTSignedInKey)
+        defaults.removeObject(forKey: Self.onboardingSkydiveReadyKey)
+    }
+
+    private func markOnboardingCompletedSilently() {
+        onboardingCompleted = true
+        UserDefaults.standard.set(true, forKey: Self.onboardingCompletedKey)
+        if !chatGPTSignedInChecked {
+            chatGPTSignedInChecked = true
+        }
+        if !skydivePermissionsChecked {
+            skydivePermissionsChecked = true
         }
     }
 
@@ -266,11 +490,30 @@ final class BridgeViewModel: ObservableObject {
             self.status = decoded
             if !didReportInitialStatus {
                 didReportInitialStatus = true
+                let watchdogReady = decoded.route_watchdog_ready ?? decoded.system_route_installed
+                let certTrusted = (decoded.cert_trusted == true)
+                if !certTrusted && !watchdogReady {
+                    // Fresh install or post-Full-Uninstall: neither CA nor Route Watchdog is installed.
+                    // Clear stale onboarding completion so the First-Run Onboarding window opens cleanly.
+                    if onboardingCompleted {
+                        onboardingCompleted = false
+                    }
+                    UserDefaults.standard.removeObject(forKey: Self.onboardingCompletedKey)
+                } else if !hadStoredOnboardingPreference
+                    && !needsFirstTimeBootstrap(decoded)
+                    && decoded.watchdog_update_required != true {
+                    // Existing already-authorized users upgrading to this version skip forced onboarding.
+                    markOnboardingCompletedSilently()
+                }
                 onInitialStatusLoaded?(decoded)
             }
             if !didSyncInitialURL {
                 self.urlInput = decoded.upstream_url
                 self.didSyncInitialURL = true
+            }
+            if !didSyncInitialDemoConfig {
+                syncDemoDraftsFromStatus(decoded, forceProvider: true)
+                self.didSyncInitialDemoConfig = true
             }
             if !decoded.trace_dir.isEmpty {
                 let resolvedPath = decoded.trace_dir.hasPrefix("/")
@@ -318,8 +561,8 @@ final class BridgeViewModel: ObservableObject {
                    let st = self.status,
                    (st.route_watchdog_ready == false) && !st.system_route_installed && st.watchdog_update_required != true {
                     bannerMessage = L(
-                        "Click \"One-Click Setup\" above to install the on-demand route watchdog and local root CA.",
-                        "请先点击上方「一键初始化」安装按需路由守护与本地根证书，自定义分流将自动生效。"
+                        "Click \"Authorize\" above to install the on-demand route watchdog and local root CA.",
+                        "请先点击上方「一键修复」安装按需路由守护与本地根证书，自定义分流将自动生效。"
                     )
                 }
             } else {
@@ -336,16 +579,6 @@ final class BridgeViewModel: ObservableObject {
         }
     }
 
-    func toggleAudio(_ enabled: Bool) async {
-        guard let url = URL(string: "\(adminBaseURL)/admin/v1/audio") else { return }
-        var req = URLRequest(url: url)
-        req.httpMethod = "POST"
-        req.setValue("application/json", forHTTPHeaderField: "Content-Type")
-        req.httpBody = try? JSONSerialization.data(withJSONObject: ["enabled": enabled])
-        _ = try? await URLSession.shared.data(for: req)
-        await refreshStatus()
-    }
-
     func removePreset(_ presetURL: String) async {
         guard let url = URL(string: "\(adminBaseURL)/admin/v1/presets") else { return }
         var req = URLRequest(url: url)
@@ -359,51 +592,190 @@ final class BridgeViewModel: ObservableObject {
         await refreshStatus()
     }
 
-    func toggleManagedLocalAgent(start: Bool) async {
-        let keyConfigured = status?.managed_local_agent_key_configured ?? false
-        let trimmedDraft = demoApiKeyDraft.trimmingCharacters(in: .whitespacesAndNewlines)
-        if start && !keyConfigured && trimmedDraft.isEmpty {
+    // MARK: - Multi-Provider Demo Server Management
+
+    var availableDemoProviders: [ManagedAgentProviderPreset] {
+        if let list = status?.managed_local_agent_providers, !list.isEmpty {
+            return list
+        }
+        let legacyFallback = ManagedAgentProviderPreset(
+            id: "dashscope",
+            name: ManagedAgentProviderPreset.dashscopeFallback.name,
+            key_env: ManagedAgentProviderPreset.dashscopeFallback.key_env,
+            key_required: true,
+            key_configured: status?.managed_local_agent_key_configured ?? false,
+            key_hint: status?.managed_local_agent_key_hint,
+            key_help_url: ManagedAgentProviderPreset.dashscopeFallback.key_help_url,
+            voice_supported: true,
+            default_voice_model: ManagedAgentProviderPreset.dashscopeFallback.default_voice_model,
+            default_cua_model: ManagedAgentProviderPreset.dashscopeFallback.default_cua_model,
+            default_base_url: ManagedAgentProviderPreset.dashscopeFallback.default_base_url,
+            custom_base_url_supported: true
+        )
+        return [legacyFallback]
+    }
+
+    func demoPreset(for id: String) -> ManagedAgentProviderPreset {
+        availableDemoProviders.first(where: { $0.id == id })
+            ?? availableDemoProviders.first
+            ?? ManagedAgentProviderPreset.dashscopeFallback
+    }
+
+    func syncDemoDraftsFromStatus(_ st: BridgeStatusResponse, forceProvider: Bool) {
+        let activeId = st.managed_local_agent_provider ?? "dashscope"
+        if forceProvider {
+            selectedDemoProviderId = activeId
+        }
+        guard selectedDemoProviderId == activeId else {
+            return
+        }
+        let preset = demoPreset(for: activeId)
+        if let cua = st.managed_local_agent_cua_model,
+           !cua.isEmpty,
+           cua != preset.default_cua_model {
+            demoCuaModelDraft = cua
+        } else {
+            demoCuaModelDraft = ""
+        }
+        if let voice = st.managed_local_agent_voice_model,
+           !voice.isEmpty,
+           voice != preset.default_voice_model {
+            demoVoiceModelDraft = voice
+        } else {
+            demoVoiceModelDraft = ""
+        }
+        if let base = st.managed_local_agent_base_url,
+           !base.isEmpty,
+           base != preset.default_base_url {
+            demoBaseUrlDraft = base
+        } else {
+            demoBaseUrlDraft = ""
+        }
+        let hasOverrides = !demoCuaModelDraft.isEmpty || !demoVoiceModelDraft.isEmpty || !demoBaseUrlDraft.isEmpty
+        showDemoAdvancedOptions = (activeId == "local" || hasOverrides)
+    }
+
+    func toggleDemoConfigEditor() {
+        if !showDemoKeyEditor {
+            if let st = status {
+                syncDemoDraftsFromStatus(st, forceProvider: true)
+            }
+            demoApiKeyDraft = ""
             showDemoKeyEditor = true
-            bannerMessage = L(
-                "Enter your DashScope API key (DASHSCOPE_API_KEY) to start the built-in Demo Server.",
-                "请先填入百炼 DASHSCOPE_API_KEY，即可一键启动内置 Demo Server。"
+        } else {
+            showDemoKeyEditor = false
+        }
+    }
+
+    func selectDemoProvider(_ providerId: String) {
+        guard providerId != selectedDemoProviderId else { return }
+        selectedDemoProviderId = providerId
+        demoApiKeyDraft = ""
+        if let st = status, st.managed_local_agent_provider == providerId {
+            syncDemoDraftsFromStatus(st, forceProvider: false)
+        } else {
+            demoCuaModelDraft = ""
+            demoVoiceModelDraft = ""
+            demoBaseUrlDraft = ""
+            showDemoAdvancedOptions = (providerId == "local")
+        }
+    }
+
+    func toggleManagedLocalAgent(start: Bool) async {
+        if !start {
+            await performManagedLocalAgentAction(
+                payload: ["action": "stop"],
+                clearDraftOnSuccess: false,
+                collapseEditorOnSuccess: false,
+                autoSwitchToLocal: false
             )
             return
         }
+
+        if showDemoKeyEditor {
+            await saveDemoConfig(andStart: true)
+            return
+        }
+
+        let activeId = status?.managed_local_agent_provider ?? selectedDemoProviderId
+        let preset = demoPreset(for: activeId)
+        let ready = status?.managed_local_agent_ready_to_start
+            ?? (!preset.key_required || preset.key_configured)
+        if !ready {
+            if let st = status {
+                syncDemoDraftsFromStatus(st, forceProvider: true)
+            }
+            showDemoKeyEditor = true
+            bannerMessage = L(
+                "Enter \(preset.key_env) for \(preset.name) (or pick another provider) to start the Demo Server.",
+                "请先配置 \(preset.name) 的 \(preset.key_env)（或切换其他提供商），即可启动内置 Demo Server。"
+            )
+            return
+        }
+
         await performManagedLocalAgentAction(
-            action: start ? "start" : "stop",
-            apiKey: start && !trimmedDraft.isEmpty ? trimmedDraft : nil,
-            autoSwitchToLocal: start
+            payload: ["action": "start"],
+            clearDraftOnSuccess: false,
+            collapseEditorOnSuccess: false,
+            autoSwitchToLocal: true
         )
     }
 
-    func saveDemoApiKey(andStart: Bool) async {
-        let trimmed = demoApiKeyDraft.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty else {
+    func saveDemoConfig(andStart: Bool) async {
+        let preset = demoPreset(for: selectedDemoProviderId)
+        let trimmedKey = demoApiKeyDraft.trimmingCharacters(in: .whitespacesAndNewlines)
+        let trimmedCua = demoCuaModelDraft.trimmingCharacters(in: .whitespacesAndNewlines)
+        let trimmedVoice = demoVoiceModelDraft.trimmingCharacters(in: .whitespacesAndNewlines)
+        let trimmedBase = demoBaseUrlDraft.trimmingCharacters(in: .whitespacesAndNewlines)
+
+        if andStart && preset.key_required && !preset.key_configured && trimmedKey.isEmpty {
             bannerMessage = L(
-                "Please enter a valid DashScope API key (DASHSCOPE_API_KEY).",
-                "请输入有效的百炼 DASHSCOPE_API_KEY。"
+                "Please enter \(preset.key_env) to start \(preset.name).",
+                "请输入 \(preset.key_env) 以启动 \(preset.name)。"
             )
             return
         }
+
+        var payload: [String: Any] = [
+            "action": andStart ? "start" : "save_config",
+            "provider": preset.id,
+            "cua_model": trimmedCua
+        ]
+        if !trimmedKey.isEmpty {
+            payload["api_key"] = trimmedKey
+        }
+        if preset.voice_supported {
+            payload["voice_model"] = trimmedVoice
+        }
+        if preset.custom_base_url_supported {
+            payload["base_url"] = trimmedBase
+        }
+
         await performManagedLocalAgentAction(
-            action: andStart ? "start" : "save_key",
-            apiKey: trimmed,
+            payload: payload,
+            clearDraftOnSuccess: !trimmedKey.isEmpty,
+            collapseEditorOnSuccess: andStart,
             autoSwitchToLocal: andStart
         )
     }
 
-    func clearDemoApiKey() async {
+    func clearDemoApiKey(provider: String? = nil) async {
+        var payload: [String: Any] = ["action": "clear_key"]
+        if let provider, !provider.isEmpty {
+            payload["provider"] = provider
+        }
         await performManagedLocalAgentAction(
-            action: "clear_key",
-            apiKey: nil,
+            payload: payload,
+            clearDraftOnSuccess: true,
+            collapseEditorOnSuccess: false,
             autoSwitchToLocal: false
         )
     }
 
     private func performManagedLocalAgentAction(
-        action: String,
-        apiKey: String?,
+        payload: [String: Any],
+        clearDraftOnSuccess: Bool,
+        collapseEditorOnSuccess: Bool,
         autoSwitchToLocal: Bool
     ) async {
         guard let url = URL(string: "\(adminBaseURL)/admin/v1/local-agent") else { return }
@@ -411,10 +783,7 @@ final class BridgeViewModel: ObservableObject {
         bannerMessage = nil
         defer { isUpdatingDemoAgent = false }
 
-        var payload: [String: Any] = ["action": action]
-        if let apiKey, !apiKey.isEmpty {
-            payload["dashscope_api_key"] = apiKey
-        }
+        let action = payload["action"] as? String ?? ""
         var req = URLRequest(url: url)
         req.httpMethod = "POST"
         req.setValue("application/json", forHTTPHeaderField: "Content-Type")
@@ -425,8 +794,10 @@ final class BridgeViewModel: ObservableObject {
             let code = (resp as? HTTPURLResponse)?.statusCode ?? 0
             let jsonObj = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any]
             if code >= 200 && code < 300 {
-                if apiKey != nil {
+                if clearDraftOnSuccess {
                     demoApiKeyDraft = ""
+                }
+                if collapseEditorOnSuccess {
                     showDemoKeyEditor = false
                 }
                 if autoSwitchToLocal {
@@ -439,6 +810,9 @@ final class BridgeViewModel: ObservableObject {
                             customURL: "http://127.0.0.1:8765",
                             presetName: L("Built-in Quick-Start Demo", "内置 Quick-Start Demo")
                         )
+                        if let st = status {
+                            syncDemoDraftsFromStatus(st, forceProvider: false)
+                        }
                         return
                     } else {
                         await openSkydiveApp()
@@ -446,6 +820,9 @@ final class BridgeViewModel: ObservableObject {
                 }
                 try? await Task.sleep(nanoseconds: 250_000_000)
                 await refreshStatus()
+                if let st = status {
+                    syncDemoDraftsFromStatus(st, forceProvider: false)
+                }
             } else {
                 if let errMsg = jsonObj?["error"] as? String, !errMsg.isEmpty {
                     bannerMessage = errMsg
@@ -455,7 +832,7 @@ final class BridgeViewModel: ObservableObject {
                         "内置 Demo Server 操作失败（HTTP \(code)）。"
                     )
                 }
-                if action == "start" && !(status?.managed_local_agent_key_configured ?? false) {
+                if action == "start" {
                     showDemoKeyEditor = true
                 }
                 await refreshStatus()
@@ -468,9 +845,10 @@ final class BridgeViewModel: ObservableObject {
         }
     }
 
-    func launchLocalBridgeDaemon(silentIfMissing: Bool = false) {
+    @discardableResult
+    func launchLocalBridgeDaemon(silentIfMissing: Bool = false) -> Bool {
         if let existing = ownedBridgeProcess, existing.isRunning {
-            return
+            return true
         }
         guard let binPath = resolveBundledBridgeBinary() else {
             if !silentIfMissing {
@@ -479,7 +857,7 @@ final class BridgeViewModel: ObservableObject {
                     "未找到内置 sky-bridge 可执行文件。"
                 )
             }
-            return
+            return false
         }
         let traceDir = trajectoryStore.traceRootURL.path
         try? FileManager.default.createDirectory(atPath: traceDir, withIntermediateDirectories: true)
@@ -524,7 +902,7 @@ final class BridgeViewModel: ObservableObject {
                 "Failed to start bundled Bridge daemon: \(error.localizedDescription)",
                 "启动内置 Bridge 失败: \(error.localizedDescription)"
             )
-            return
+            return false
         }
 
         Task {
@@ -534,6 +912,7 @@ final class BridgeViewModel: ObservableObject {
                 if bridgeOnline { break }
             }
         }
+        return true
     }
 
     func stopOwnedBridgeDaemon() {
@@ -600,6 +979,32 @@ final class BridgeViewModel: ObservableObject {
             || text.contains("取消")
     }
 
+    private func finishPrivilegedRouteScript(
+        action: String,
+        reportedError: String?,
+        resetOnboardingOnUninstall: Bool = false
+    ) async {
+        self.isRunningBootstrap = false
+        self.bannerMessage = reportedError
+        if resetOnboardingOnUninstall && action == "uninstall" && reportedError == nil {
+            self.resetOnboardingState()
+        }
+        await self.refreshStatus()
+        if self.shouldDisplayOnboarding
+            || action == "bootstrap"
+            || action == "on"
+            || action == "init-cert"
+            || action == "upgrade-watchdog" {
+            self.onEnsureControlWindowVisible?()
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.15) { [weak self] in
+                self?.focusControlWindow(center: false)
+            }
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.35) { [weak self] in
+                self?.focusControlWindow(center: false)
+            }
+        }
+    }
+
     func runPrivilegedRouteScript(action: String) {
         guard let scriptPath = resolveRouteScriptPath() else {
             bannerMessage = L(
@@ -607,6 +1012,10 @@ final class BridgeViewModel: ObservableObject {
                 "未找到内置路由引导脚本 sky_bridge_route.sh。"
             )
             return
+        }
+        if shouldDisplayOnboarding
+            && (action == "bootstrap" || action == "on" || action == "init-cert" || action == "upgrade-watchdog") {
+            onEnsureControlWindowVisible?()
         }
         isRunningBootstrap = true
         bannerMessage = nil
@@ -660,11 +1069,7 @@ final class BridgeViewModel: ObservableObject {
                         )
                         if trustRc != 0 {
                             if Self.isUserCancellation(trustOut) {
-                                await MainActor.run {
-                                    self.isRunningBootstrap = false
-                                    self.bannerMessage = nil
-                                    Task { await self.refreshStatus() }
-                                }
+                                await self.finishPrivilegedRouteScript(action: action, reportedError: nil)
                                 return
                             }
                             finalError = trustOut.isEmpty
@@ -702,9 +1107,11 @@ final class BridgeViewModel: ObservableObject {
                 let script = NSAppleScript(source: appleScriptSource)
                 _ = script?.executeAndReturnError(&errDict)
                 if let errText = errDict?[NSAppleScript.errorMessage] as? String {
-                    if !Self.isUserCancellation(errText) {
-                        finalError = errText
+                    if Self.isUserCancellation(errText) {
+                        await self.finishPrivilegedRouteScript(action: action, reportedError: nil)
+                        return
                     }
+                    finalError = errText
                 }
             }
 
@@ -722,12 +1129,11 @@ final class BridgeViewModel: ObservableObject {
                 }
             }
 
-            let reportedError = finalError
-            await MainActor.run {
-                self.isRunningBootstrap = false
-                self.bannerMessage = reportedError
-                Task { await self.refreshStatus() }
-            }
+            await self.finishPrivilegedRouteScript(
+                action: action,
+                reportedError: finalError,
+                resetOnboardingOnUninstall: true
+            )
         }
     }
 
@@ -743,8 +1149,9 @@ final class BridgeViewModel: ObservableObject {
         }
         // Fallback: open Skydive.app directly via NSWorkspace if Bridge admin endpoint is offline
         let candidates = [
-            "\(NSHomeDirectory())/.codex/skydive/Skydive.app",
-            "/Applications/Skydive.app"
+            "/Applications/Skydive.app",
+            "\(NSHomeDirectory())/Applications/Skydive.app",
+            "\(NSHomeDirectory())/.codex/skydive/Skydive.app"
         ]
         if let path = candidates.first(where: { FileManager.default.fileExists(atPath: $0) }) {
             NSWorkspace.shared.open(URL(fileURLWithPath: path))
@@ -782,12 +1189,31 @@ final class BridgeViewModel: ObservableObject {
         }
     }
 
-    func focusControlWindow() {
+    func focusControlWindow(center: Bool = true) {
         NSApplication.shared.activate(ignoringOtherApps: true)
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.08) {
+        let bringToFront: () -> Bool = {
+            var found = false
             for window in NSApplication.shared.windows where window.identifier?.rawValue.contains("control") == true || window.title == "SkyBridge" {
-                window.center()
+                if window.isMiniaturized {
+                    window.deminiaturize(nil)
+                }
+                if center {
+                    window.center()
+                }
                 window.makeKeyAndOrderFront(nil)
+                window.orderFrontRegardless()
+                found = true
+            }
+            if found {
+                NSApplication.shared.activate(ignoringOtherApps: true)
+            }
+            return found
+        }
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.08) {
+            if !bringToFront() {
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.20) {
+                    _ = bringToFront()
+                }
             }
         }
     }
@@ -800,6 +1226,25 @@ final class BridgeViewModel: ObservableObject {
                 window.makeKeyAndOrderFront(nil)
             }
         }
+    }
+}
+
+// MARK: - Root Container Switching Onboarding & Main Control Panel
+
+struct BridgeRootView: View {
+    @ObservedObject var vm: BridgeViewModel
+
+    var body: some View {
+        Group {
+            if vm.shouldDisplayOnboarding {
+                OnboardingView(vm: vm)
+                    .transition(.opacity)
+            } else {
+                BridgePopoverView(vm: vm)
+                    .transition(.opacity)
+            }
+        }
+        .animation(.easeInOut(duration: 0.2), value: vm.shouldDisplayOnboarding)
     }
 }
 
@@ -816,8 +1261,8 @@ struct BridgePopoverView: View {
                 offlineHeaderSection
                 offlineCard
             } else if let st = vm.status {
-                if vm.needsFirstTimeBootstrap(st) {
-                    firstTimeSetupCard(st: st)
+                if vm.needsFirstTimeBootstrap(st) || st.watchdog_update_required == true {
+                    authRevokedWarningStrip(st: st)
                 }
 
                 vpnHeroSwitchCard(st: st)
@@ -830,7 +1275,9 @@ struct BridgePopoverView: View {
                         .help(reason)
                 }
                 customEndpointCard(st: st)
-                servicesControlCard(st: st)
+                if st.managed_local_agent_available {
+                    demoServerCard(st: st)
+                }
             }
 
             trajectoryLauncherCard
@@ -1002,77 +1449,70 @@ struct BridgePopoverView: View {
         }
     }
 
-    // MARK: - First-Time One-Click Bootstrap Card
+    // MARK: - Non-Intrusive Auth Revoked / Update Warning Strip
 
-    private func firstTimeSetupCard(st: BridgeStatusResponse) -> some View {
+    private func authRevokedWarningStrip(st: BridgeStatusResponse) -> some View {
         let upgrade = st.watchdog_update_required == true
-        return MenuControlCard {
-            VStack(alignment: .leading, spacing: 8) {
-                HStack(alignment: .top, spacing: 10) {
-                    ControlIconWell(symbol: "wand.and.stars", tint: .blue)
-                    VStack(alignment: .leading, spacing: 2) {
-                        Text(upgrade
-                             ? l10n.text("Route Watchdog update", "更新路由守护")
-                             : l10n.text("First-Time Setup · One-Click Bootstrap", "首次使用 · 一键初始化环境"))
-                            .font(.subheadline.weight(.semibold))
-                        Text(setupDetailText(st))
-                            .font(.caption)
-                            .foregroundStyle(.secondary)
-                            .fixedSize(horizontal: false, vertical: true)
-                    }
-                }
-
-                Button {
-                    vm.runPrivilegedRouteScript(action: upgrade ? "upgrade-watchdog" : "bootstrap")
-                } label: {
-                    HStack(spacing: 6) {
-                        if vm.isRunningBootstrap {
-                            ProgressView().controlSize(.small)
-                        }
-                        if upgrade {
-                            Text(vm.isRunningBootstrap
-                                 ? l10n.text("Updating…", "正在更新…")
-                                 : l10n.text("Update Route Watchdog…", "授权更新路由守护…"))
-                        } else {
-                            Text(vm.isRunningBootstrap
-                             ? l10n.text("Installing local CA & route watchdog…", "正在配置本地证书与分流…")
-                             : l10n.text("One-Click Setup (CA & Route)…", "一键初始化本地分流与根证书…"))
-                        }
-                    }
-                    .frame(maxWidth: .infinity)
-                }
-                .buttonStyle(.borderedProminent)
-                .controlSize(.regular)
-                .disabled(vm.isRunningBootstrap)
+        let message: String = {
+            if upgrade {
+                return l10n.text("Route Watchdog update required", "路由守护进程需要更新")
             }
-        }
-    }
+            let missingCert = (st.cert_trusted == false)
+            let missingWatchdog = !(st.route_watchdog_ready ?? st.system_route_installed)
+            if missingCert && missingWatchdog {
+                return l10n.text("Local CA & Route authorization missing", "本地根证书与路由授权未生效")
+            } else if missingCert {
+                return l10n.text("Local TLS Root CA is not trusted", "本地 TLS 根证书信任已失效")
+            } else {
+                return l10n.text("On-demand Route Watchdog not installed", "按需路由守护进程未安装")
+            }
+        }()
 
-    private func setupDetailText(_ st: BridgeStatusResponse) -> String {
-        if st.watchdog_update_required == true {
-            return l10n.text(
-                "The previous service is still installed. Authorize its replacement to enable local routing. Your certificates and server settings are kept.",
-                "系统仍在使用旧版服务。请授权更新后再用自定义分流。现有证书和服务器设置会保留。"
-            )
+        return HStack(spacing: 8) {
+            Image(systemName: "exclamationmark.shield.fill")
+                .font(.subheadline)
+                .foregroundStyle(.orange)
+
+            Text(message)
+                .font(.caption.weight(.medium))
+                .foregroundStyle(.primary)
+                .lineLimit(1)
+                .truncationMode(.tail)
+
+            Spacer(minLength: 4)
+
+            Button {
+                vm.runPrivilegedRouteScript(action: upgrade ? "upgrade-watchdog" : "bootstrap")
+            } label: {
+                if vm.isRunningBootstrap {
+                    ProgressView().controlSize(.mini)
+                } else {
+                    Text(upgrade ? l10n.text("Update", "更新") : l10n.text("Authorize", "一键修复"))
+                }
+            }
+            .buttonStyle(.borderedProminent)
+            .controlSize(.mini)
+            .disabled(vm.isRunningBootstrap)
+
+            Button {
+                withAnimation(.easeInOut(duration: 0.2)) {
+                    vm.reopenOnboarding()
+                }
+            } label: {
+                Image(systemName: "checklist")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            }
+            .buttonStyle(.plain)
+            .help(l10n.text("Open Setup Checklist / Onboarding…", "打开初始化配置向导…"))
         }
-        let missingCert = (st.cert_trusted == false)
-        let missingWatchdog = !(st.route_watchdog_ready ?? st.system_route_installed)
-        if missingCert && missingWatchdog {
-            return l10n.text(
-                "One-time authorization installs the local root CA and on-demand route watchdog. Active only in Custom mode; macOS network restores automatically when OFF or Quit.",
-                "仅需一次系统授权，自动完成本地根证书信任与按需路由守护安装；仅在开启自定义模式时生效，关闭或退出后自动还原系统网络。"
-            )
-        } else if missingCert {
-            return l10n.text(
-                "Local TLS root CA is not yet trusted in macOS Keychain. Click below to trust it.",
-                "检测到本地 TLS 根证书尚未加入 macOS 钥匙串信任，点击下方按钮一键信任。"
-            )
-        } else {
-            return l10n.text(
-                "On-demand Route Watchdog is not installed yet. Authorize once so routing toggles automatically with the switch.",
-                "检测到按需路由守护进程（Route Watchdog）尚未安装，点击下方按钮一次授权即可在开关切换及退出时自动托管路由。"
-            )
-        }
+        .padding(.horizontal, 10)
+        .padding(.vertical, 7)
+        .background(Color.orange.opacity(0.11), in: RoundedRectangle(cornerRadius: 9, style: .continuous))
+        .overlay(
+            RoundedRectangle(cornerRadius: 9, style: .continuous)
+                .strokeBorder(Color.orange.opacity(0.28), lineWidth: 0.5)
+        )
     }
 
     // MARK: - Offline State
@@ -1197,151 +1637,11 @@ struct BridgePopoverView: View {
         .animation(.easeInOut(duration: 0.18), value: isCustomOn)
     }
 
-    // MARK: - Hardware Audio & Managed Cascade Engine Toggles
+    // MARK: - Managed Demo Server Card
 
-    private func servicesControlCard(st: BridgeStatusResponse) -> some View {
+    private func demoServerCard(st: BridgeStatusResponse) -> some View {
         MenuControlCard {
-            VStack(spacing: 10) {
-                HStack(spacing: 10) {
-                    ControlIconWell(
-                        symbol: st.local_audio_enabled ? "speaker.wave.2.fill" : "speaker.slash.fill",
-                        tint: st.local_audio_enabled ? .blue : .secondary
-                    )
-
-                    VStack(alignment: .leading, spacing: 1) {
-                        Text(l10n.text("Speaker Voice Playout", "物理扬声器语音播报"))
-                            .font(.subheadline)
-                        Text(st.audio_device_name)
-                            .font(.caption2)
-                            .foregroundStyle(.secondary)
-                            .lineLimit(1)
-                    }
-
-                    Spacer()
-
-                    Toggle("", isOn: Binding(
-                        get: { st.local_audio_enabled },
-                        set: { val in Task { await vm.toggleAudio(val) } }
-                    ))
-                    .labelsHidden()
-                    .toggleStyle(.switch)
-                    .controlSize(.small)
-                }
-
-                if st.managed_local_agent_available {
-                    Divider()
-
-                    let keyReady = st.managed_local_agent_key_configured ?? false
-                    VStack(alignment: .leading, spacing: 8) {
-                        HStack(spacing: 10) {
-                            ControlIconWell(
-                                symbol: "sparkles",
-                                tint: st.managed_local_agent_running ? .indigo : .secondary
-                            )
-
-                            VStack(alignment: .leading, spacing: 1) {
-                                HStack(spacing: 5) {
-                                    Text(l10n.text("Demo Server", "内置 Demo Server"))
-                                        .font(.subheadline)
-                                        .lineLimit(1)
-                                    Text("Quick-Start")
-                                        .font(.system(size: 9, weight: .semibold))
-                                        .foregroundStyle(.indigo)
-                                        .padding(.horizontal, 5)
-                                        .padding(.vertical, 1)
-                                        .background(Color.indigo.opacity(0.12), in: Capsule())
-                                }
-
-                                if st.managed_local_agent_running {
-                                    Text(l10n.text("Running · 127.0.0.1:8765", "运行中 · Omni + DeepSeek · 127.0.0.1:8765"))
-                                        .font(.caption2.monospaced())
-                                        .foregroundStyle(.secondary)
-                                        .lineLimit(1)
-                                } else if keyReady, let hint = st.managed_local_agent_key_hint {
-                                    Text(l10n.text("Key ready (\(hint)) · Toggle on", "已配置百炼 Key (\(hint)) · 开启即用"))
-                                        .font(.caption2)
-                                        .foregroundStyle(.secondary)
-                                        .lineLimit(1)
-                                } else {
-                                    Text(l10n.text("Add DashScope key for instant demo", "填入百炼 API Key 即可免部署体验"))
-                                        .font(.caption2)
-                                        .foregroundStyle(.orange)
-                                        .lineLimit(1)
-                                }
-                            }
-
-                            Spacer()
-
-                            Button {
-                                vm.showDemoKeyEditor.toggle()
-                            } label: {
-                                Image(systemName: keyReady ? "key.fill" : "key")
-                                    .font(.caption)
-                                    .foregroundStyle(vm.showDemoKeyEditor ? .indigo : .secondary)
-                            }
-                            .buttonStyle(.plain)
-                            .help(keyReady
-                                  ? l10n.text("Update or clear DashScope API key", "更新或清除百炼 API Key")
-                                  : l10n.text("Configure DASHSCOPE_API_KEY", "配置百炼 DASHSCOPE_API_KEY"))
-
-                            Toggle("", isOn: Binding(
-                                get: { st.managed_local_agent_running },
-                                set: { val in Task { await vm.toggleManagedLocalAgent(start: val) } }
-                            ))
-                            .labelsHidden()
-                            .toggleStyle(.switch)
-                            .controlSize(.small)
-                            .disabled(vm.isUpdatingDemoAgent)
-                        }
-
-                        if vm.showDemoKeyEditor {
-                            VStack(alignment: .leading, spacing: 6) {
-                                SecureField(l10n.text("Paste DASHSCOPE_API_KEY (sk-...)", "粘贴百炼 DASHSCOPE_API_KEY (sk-...)"), text: $vm.demoApiKeyDraft)
-                                    .textFieldStyle(.roundedBorder)
-                                    .font(.caption.monospaced())
-
-                                HStack(spacing: 6) {
-                                    Button(st.managed_local_agent_running
-                                           ? l10n.text("Update & Restart", "更新并重启")
-                                           : l10n.text("Save & Start", "保存并启动")) {
-                                        Task { await vm.saveDemoApiKey(andStart: true) }
-                                    }
-                                    .buttonStyle(.borderedProminent)
-                                    .controlSize(.mini)
-                                    .disabled(vm.isUpdatingDemoAgent || vm.demoApiKeyDraft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
-
-                                    Button(l10n.text("Save Only", "仅保存")) {
-                                        Task { await vm.saveDemoApiKey(andStart: false) }
-                                    }
-                                    .buttonStyle(.bordered)
-                                    .controlSize(.mini)
-                                    .disabled(vm.isUpdatingDemoAgent || vm.demoApiKeyDraft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
-
-                                    Spacer()
-
-                                    if keyReady {
-                                        Button(l10n.text("Clear Key", "清除 Key"), role: .destructive) {
-                                            Task { await vm.clearDemoApiKey() }
-                                        }
-                                        .buttonStyle(.borderless)
-                                        .controlSize(.mini)
-                                        .disabled(vm.isUpdatingDemoAgent)
-                                    }
-                                }
-
-                                Text(l10n.text(
-                                    "Stored locally with 0600 permissions. Turn off the switch above when connecting to your own remote/local server.",
-                                    "仅保存在本机 0600 权限配置文件中；接入自研或远端 Server 时关闭上方开关即可。"
-                                ))
-                                    .font(.system(size: 10))
-                                    .foregroundStyle(.secondary)
-                                    .fixedSize(horizontal: false, vertical: true)
-                            }
-                            .padding(.top, 2)
-                        }
-                    }
-                }
-            }
+            DemoServerSectionView(vm: vm, status: st)
         }
     }
 
@@ -1386,7 +1686,7 @@ struct BridgePopoverView: View {
         HStack(spacing: 8) {
             if let st = vm.status, vm.bridgeOnline {
                 HStack(spacing: 5) {
-                    Image(systemName: "externaldrive.badge.shield.checkmark")
+                    Image(systemName: "lock.shield")
                         .font(.caption2)
                         .foregroundStyle(.secondary)
                     Text(st.active_vault_profile)
@@ -1497,6 +1797,14 @@ struct BridgePopoverView: View {
                 }
 
                 Button {
+                    withAnimation(.easeInOut(duration: 0.2)) {
+                        vm.reopenOnboarding()
+                    }
+                } label: {
+                    Label(l10n.text("Setup Checklist / Onboarding…", "初始化配置向导…"), systemImage: "checklist")
+                }
+
+                Button {
                     vm.runPrivilegedRouteScript(action: "bootstrap")
                 } label: {
                     Label(l10n.text("One-Click Setup (CA & Route)…", "一键初始化证书与系统分流…"), systemImage: "wand.and.stars")
@@ -1539,7 +1847,7 @@ struct BridgePopoverView: View {
 
 // MARK: - Apple Control Center Card & Icon Well Primitives
 
-private struct MenuControlCard<Content: View>: View {
+struct MenuControlCard<Content: View>: View {
     @ViewBuilder let content: Content
 
     var body: some View {
@@ -1557,7 +1865,7 @@ private struct MenuControlCard<Content: View>: View {
     }
 }
 
-private struct ControlIconWell: View {
+struct ControlIconWell: View {
     let symbol: String
     let tint: Color
 
@@ -1579,11 +1887,14 @@ final class BridgeAppDelegate: NSObject, NSApplicationDelegate {
     var onAutoOpenTrajectories: (() -> Void)?
     var onOpenControlWindow: (() -> Void)?
     var onTerminateCleanup: (() -> Void)?
+    var didWireHooks = false
 
     private var pendingOpenControl = false
     private var pendingOpenTrajectories = false
+    private var didFinishLaunching = false
     private var shouldAutoOpenOnFirstTimeSetup = false
     private var didEvaluateInitialSetupWindow = false
+    private var pendingInitialNeedsSetup: Bool?
 
     private func isLaunchedAsLoginItem() -> Bool {
         guard let event = NSAppleEventManager.shared().currentAppleEvent,
@@ -1595,6 +1906,7 @@ final class BridgeAppDelegate: NSObject, NSApplicationDelegate {
     }
 
     func applicationDidFinishLaunching(_ notification: Notification) {
+        didFinishLaunching = true
         NSApplication.shared.setActivationPolicy(.accessory)
         let args = CommandLine.arguments
         if args.contains("--open-trajectories") {
@@ -1605,9 +1917,17 @@ final class BridgeAppDelegate: NSObject, NSApplicationDelegate {
             // cleanly in the menu bar.
             shouldAutoOpenOnFirstTimeSetup = true
         }
+        if let pending = pendingInitialNeedsSetup {
+            pendingInitialNeedsSetup = nil
+            handleInitialStatusIfNeeded(needsSetup: pending)
+        }
     }
 
     func handleInitialStatusIfNeeded(needsSetup: Bool) {
+        if !didFinishLaunching {
+            pendingInitialNeedsSetup = needsSetup
+            return
+        }
         guard shouldAutoOpenOnFirstTimeSetup, !didEvaluateInitialSetupWindow else { return }
         didEvaluateInitialSetupWindow = true
         if needsSetup {
@@ -1664,8 +1984,14 @@ struct SkyBridgeMenuBarApp: App {
     @Environment(\.openWindow) private var openWindow
 
     var body: some Scene {
+        scheduleInitialHookWiringIfNeeded()
+        return scenes
+    }
+
+    @SceneBuilder
+    private var scenes: some Scene {
         MenuBarExtra {
-            BridgePopoverView(vm: viewModel)
+            BridgeRootView(vm: viewModel)
                 .onAppear {
                     wireAppDelegateHooks()
                 }
@@ -1680,7 +2006,7 @@ struct SkyBridgeMenuBarApp: App {
         .menuBarExtraStyle(.window)
 
         Window("SkyBridge", id: "control") {
-            BridgePopoverView(vm: viewModel)
+            BridgeRootView(vm: viewModel)
                 .background(Color(nsColor: .windowBackgroundColor))
                 .onAppear {
                     wireAppDelegateHooks()
@@ -1699,26 +2025,47 @@ struct SkyBridgeMenuBarApp: App {
         .windowToolbarStyle(.unified)
     }
 
-    private func wireAppDelegateHooks() {
+    private func scheduleInitialHookWiringIfNeeded() {
+        guard !appDelegate.didWireHooks else { return }
+        let delegate = appDelegate
         let vm = viewModel
         let opener = openWindow
-        if appDelegate.onTerminateCleanup == nil {
-            appDelegate.onTerminateCleanup = {
+        DispatchQueue.main.async {
+            Self.wireAppDelegateHooks(delegate: delegate, vm: vm, opener: opener)
+        }
+    }
+
+    private func wireAppDelegateHooks() {
+        Self.wireAppDelegateHooks(delegate: appDelegate, vm: viewModel, opener: openWindow)
+    }
+
+    @MainActor
+    private static func wireAppDelegateHooks(
+        delegate: BridgeAppDelegate,
+        vm: BridgeViewModel,
+        opener: OpenWindowAction
+    ) {
+        delegate.didWireHooks = true
+        if delegate.onTerminateCleanup == nil {
+            delegate.onTerminateCleanup = {
                 MainActor.assumeIsolated {
                     vm.stopOwnedBridgeDaemon()
                 }
             }
         }
-        if appDelegate.onOpenControlWindow == nil {
-            appDelegate.onOpenControlWindow = {
-                opener(id: "control")
-                Task { @MainActor in
-                    vm.focusControlWindow()
+        if delegate.onOpenControlWindow == nil {
+            delegate.onOpenControlWindow = {
+                MainActor.assumeIsolated {
+                    let alreadyVisible = NSApplication.shared.windows.contains {
+                        ($0.identifier?.rawValue.contains("control") == true || $0.title == "SkyBridge") && $0.isVisible
+                    }
+                    opener(id: "control")
+                    vm.focusControlWindow(center: !alreadyVisible)
                 }
             }
         }
-        if appDelegate.onAutoOpenTrajectories == nil {
-            appDelegate.onAutoOpenTrajectories = {
+        if delegate.onAutoOpenTrajectories == nil {
+            delegate.onAutoOpenTrajectories = {
                 opener(id: "trajectories")
                 Task { @MainActor in
                     vm.focusTrajectoryWindow()
@@ -1726,15 +2073,28 @@ struct SkyBridgeMenuBarApp: App {
             }
         }
         if vm.onInitialStatusLoaded == nil {
-            let delegate = appDelegate
             vm.onInitialStatusLoaded = { [weak vm] st in
                 guard let vm else { return }
-                delegate.handleInitialStatusIfNeeded(needsSetup: vm.needsFirstTimeBootstrap(st))
+                let needsSetup = vm.shouldDisplayOnboarding || vm.needsFirstTimeBootstrap(st) || st.watchdog_update_required == true
+                delegate.handleInitialStatusIfNeeded(needsSetup: needsSetup)
+            }
+        }
+        if vm.onInitialOnboardingFallback == nil {
+            vm.onInitialOnboardingFallback = {
+                delegate.handleInitialStatusIfNeeded(needsSetup: true)
+            }
+        }
+        if vm.onEnsureControlWindowVisible == nil {
+            vm.onEnsureControlWindowVisible = {
+                delegate.requestOpenControlWindow()
             }
         }
         if let existing = vm.status {
-            appDelegate.handleInitialStatusIfNeeded(needsSetup: vm.needsFirstTimeBootstrap(existing))
+            let needsSetup = vm.shouldDisplayOnboarding || vm.needsFirstTimeBootstrap(existing) || existing.watchdog_update_required == true
+            delegate.handleInitialStatusIfNeeded(needsSetup: needsSetup)
+        } else if vm.consumePendingOnboardingFallbackIfNeeded() {
+            delegate.handleInitialStatusIfNeeded(needsSetup: true)
         }
-        appDelegate.flushPendingActions()
+        delegate.flushPendingActions()
     }
 }

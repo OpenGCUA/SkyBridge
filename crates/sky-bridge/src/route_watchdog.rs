@@ -400,9 +400,9 @@ async fn handle_watchdog_client(
                     "STATUS" => {
                         let g = state.lock().await;
                         if g.route_active {
-                            format!("OK ACTIVE {} PF2\n", g.active_leases.len())
+                            format!("OK ACTIVE {} PF3\n", g.active_leases.len())
                         } else {
-                            "OK INACTIVE 0 PF2\n".to_owned()
+                            "OK INACTIVE 0 PF3\n".to_owned()
                         }
                     }
                     "ENABLE" => {
@@ -668,7 +668,7 @@ async fn acquire_lease(socket_path: &Path) -> Result<BufReader<UnixStream>> {
     let mut reader = BufReader::new(stream);
     // Never let a previous LaunchDaemon perform a full ruleset reload.
     let status = send_and_read_reply(&mut reader, "STATUS\n").await?;
-    anyhow::ensure!(status.trim_end().ends_with(" PF2"), "Route Watchdog update required");
+    anyhow::ensure!(status.trim_end().ends_with(" PF3"), "Route Watchdog update required");
     let cmd = format!("ENABLE {}\n", std::process::id());
     let reply = send_and_read_reply(&mut reader, &cmd).await?;
     if reply.starts_with("OK ACTIVE") {
@@ -707,7 +707,7 @@ async fn watchdog_compatibility(socket_path: &Path) -> Option<bool> {
     };
     let mut reader = BufReader::new(stream);
     match send_and_read_reply(&mut reader, "STATUS\n").await {
-        Ok(resp) if resp.starts_with("OK ") => Some(resp.trim_end().ends_with(" PF2")),
+        Ok(resp) if resp.starts_with("OK ") => Some(resp.trim_end().ends_with(" PF3")),
         _ => None,
     }
 }
@@ -768,20 +768,23 @@ mod tests {
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn refuses_to_activate_a_pre_upgrade_daemon() {
-        let path = std::env::temp_dir().join(format!("sb-{}.sock", &uuid::Uuid::new_v4().simple().to_string()[..8]));
-        let listener = UnixListener::bind(&path).unwrap();
-        let server = tokio::spawn(async move {
-            let mut stream = BufReader::new(listener.accept().await.unwrap().0);
-            let mut line = String::new();
-            stream.read_line(&mut line).await.unwrap();
-            assert_eq!(line, "STATUS\n");
-            stream.get_mut().write_all(b"OK INACTIVE 0\n").await.unwrap();
-            assert_eq!(stream.read_line(&mut line).await.unwrap(), 0);
-        });
-        let result = acquire_lease(&path).await;
-        assert!(result.unwrap_err().to_string().contains("update required"));
-        server.await.unwrap();
-        fs::remove_file(&path).unwrap();
+        for legacy_status in ["OK INACTIVE 0\n", "OK INACTIVE 0 PF2\n"] {
+            let path = std::env::temp_dir().join(format!("sb-{}.sock", &uuid::Uuid::new_v4().simple().to_string()[..8]));
+            let listener = UnixListener::bind(&path).unwrap();
+            let reply = legacy_status.as_bytes().to_vec();
+            let server = tokio::spawn(async move {
+                let mut stream = BufReader::new(listener.accept().await.unwrap().0);
+                let mut line = String::new();
+                stream.read_line(&mut line).await.unwrap();
+                assert_eq!(line, "STATUS\n");
+                stream.get_mut().write_all(&reply).await.unwrap();
+                assert_eq!(stream.read_line(&mut line).await.unwrap(), 0);
+            });
+            let result = acquire_lease(&path).await;
+            assert!(result.unwrap_err().to_string().contains("update required"));
+            server.await.unwrap();
+            fs::remove_file(&path).unwrap();
+        }
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
