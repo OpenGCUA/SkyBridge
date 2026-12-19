@@ -702,12 +702,32 @@ async fn test_full_webrtc_e2e_http201_dcid0_opus_h264_livetyping_and_nack_recove
         .send_video_frame_rgb24_at_unix_ns(1056, 612, &rgb, t1_unix_ns, Some((200, 200)))
         .await?;
 
-    // 4. Stream 80 ms of 16 kHz mic speech as 48 kHz stereo Opus RTP and verify server decodes 16 kHz mono chunks!
+    // 4. Stream 16 kHz mic speech as 48 kHz stereo Opus RTP until server decodes >=3 16 kHz mono chunks.
+    //    Register `Notified` before checking the counter and re-send bursts if initial UDP packets raced SRTP setup.
     let mic16k: Vec<i16> = (0..1280)
         .map(|i| ((i as f64 * 0.2).sin() * 9_000.0) as i16)
         .collect();
-    client.stream_audio_pcm16k_mono(&mic16k, false).await?;
-    tokio::time::timeout(Duration::from_secs(5), audio_ready.notified()).await?;
+    let audio_deadline = tokio::time::Instant::now() + Duration::from_secs(8);
+    loop {
+        let notified = audio_ready.notified();
+        tokio::pin!(notified);
+        notified.as_mut().enable();
+        if *audio_chunks.lock().await >= 3 {
+            break;
+        }
+        client.stream_audio_pcm16k_mono(&mic16k, false).await?;
+        if *audio_chunks.lock().await >= 3 {
+            break;
+        }
+        let rem = audio_deadline.saturating_duration_since(tokio::time::Instant::now());
+        if rem.is_zero() {
+            anyhow::bail!(
+                "timed out waiting for server to decode >=3 Opus audio chunks (got {})",
+                *audio_chunks.lock().await
+            );
+        }
+        let _ = tokio::time::timeout(rem.min(Duration::from_millis(250)), notified).await;
+    }
 
     // 5. Send `input.text.append` and await `input.accepted` + 3-phase LiveTyping + `memory.update` (`done`)!
     let (ev_id, sub_id) = client
