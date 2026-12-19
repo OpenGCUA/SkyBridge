@@ -87,8 +87,6 @@ Voice-to-GUI transit planning on Amap (`ditu.amap.com`) and structured summary s
 
 [![Watch SkyBridge Demo — Voice-to-GUI Amap Transit & TextEdit (0:49)](assets/demo-amap-transit.jpg)](https://github.com/user-attachments/assets/f735d3bf-5297-46ba-b9f3-e99f34147c0a)
 
-[▶ Watch full demo with audio (0:49)](https://github.com/user-attachments/assets/f735d3bf-5297-46ba-b9f3-e99f34147c0a)
-
 <a name="screenshots"></a>
 
 ## 🖼️ Menu Bar App & Trajectory Inspector
