@@ -5,44 +5,91 @@
 use crate::anthropic_client::AnthropicCuaClient;
 use crate::config::AgentServerConfig;
 use crate::deepseek_client::DeepSeekCuaClient;
-use crate::providers::{CuaWireProtocol, ResolvedCoordSpace};
+use crate::fake_client::FakeCuaClient;
+use crate::gemini_client::GeminiNativeCuaClient;
+use crate::openai_responses_client::OpenAiResponsesCuaClient;
+use crate::providers::{
+    should_use_gemini_native, should_use_openai_responses, ProviderId, ResolvedCoordSpace,
+};
 use anyhow::Result;
 use async_trait::async_trait;
 use base64::Engine;
-use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use tokio_util::sync::CancellationToken;
 
-/// Unified CUA streaming client supporting both OpenAI-compatible endpoints
-/// (DashScope, OpenAI, Gemini, OpenRouter, DeepSeek Direct, Ollama/Local) and
-/// native Anthropic Messages API (`/v1/messages`).
+pub use sky_bridge_server_kit::lanes::{
+    fence_untrusted_text, format_actionable_http_error, CuaDeltaSink, CuaFrameInput, CuaProvider,
+    CuaStreamOutcome, CuaTurnTelemetry, FnDeltaSink,
+};
+
+/// Unified CUA streaming client dispatching across all 5 wire lanes:
+/// - `OpenAiCompat`: DashScope, OpenRouter, DeepSeek Direct, Local Ollama/LM Studio/vLLM, and custom URLs
+/// - `OpenAiResponses`: native `POST /v1/responses` SSE for official OpenAI endpoints
+/// - `GeminiNative`: native `:streamGenerateContent?alt=sse` for official Google Gemini endpoints
+/// - `Anthropic`: native `/v1/messages` SSE
+/// - `Fake`: zero-key offline scripted client (`fake:demo`)
 #[derive(Clone)]
 pub enum CuaClient {
     OpenAiCompat(DeepSeekCuaClient),
+    OpenAiResponses(OpenAiResponsesCuaClient),
+    GeminiNative(GeminiNativeCuaClient),
     Anthropic(AnthropicCuaClient),
+    Fake(FakeCuaClient),
 }
 
 impl CuaClient {
     pub fn new(config: &AgentServerConfig) -> Result<Self> {
-        match config.provider.cua_wire_protocol() {
-            CuaWireProtocol::OpenAiCompat => Ok(Self::OpenAiCompat(DeepSeekCuaClient::new(config)?)),
-            CuaWireProtocol::AnthropicMessages => {
-                Ok(Self::Anthropic(AnthropicCuaClient::new(config)?))
+        match config.provider {
+            ProviderId::Anthropic => Ok(Self::Anthropic(AnthropicCuaClient::new(config)?)),
+            ProviderId::Fake => Ok(Self::Fake(FakeCuaClient::new(config))),
+            ProviderId::OpenAi => {
+                if should_use_openai_responses(config.cua_http_url()) {
+                    Ok(Self::OpenAiResponses(OpenAiResponsesCuaClient::new(config)?))
+                } else {
+                    Ok(Self::OpenAiCompat(DeepSeekCuaClient::new(config)?))
+                }
             }
+            ProviderId::Gemini => {
+                if should_use_gemini_native(config.cua_http_url()) {
+                    Ok(Self::GeminiNative(GeminiNativeCuaClient::new(config)?))
+                } else {
+                    Ok(Self::OpenAiCompat(DeepSeekCuaClient::new(config)?))
+                }
+            }
+            ProviderId::DashScope
+            | ProviderId::OpenRouter
+            | ProviderId::DeepSeek
+            | ProviderId::Local => Ok(Self::OpenAiCompat(DeepSeekCuaClient::new(config)?)),
+        }
+    }
+
+    pub fn provider_id(&self) -> ProviderId {
+        match self {
+            Self::OpenAiCompat(c) => c.vendor().to_provider_id(),
+            Self::OpenAiResponses(_) => ProviderId::OpenAi,
+            Self::GeminiNative(_) => ProviderId::Gemini,
+            Self::Anthropic(_) => ProviderId::Anthropic,
+            Self::Fake(_) => ProviderId::Fake,
         }
     }
 
     pub fn model(&self) -> &str {
         match self {
             Self::OpenAiCompat(c) => c.model(),
+            Self::OpenAiResponses(c) => c.model(),
+            Self::GeminiNative(c) => c.model(),
             Self::Anthropic(c) => c.model(),
+            Self::Fake(c) => c.model(),
         }
     }
 
     pub fn endpoint_url(&self) -> &str {
         match self {
             Self::OpenAiCompat(c) => c.endpoint_url(),
+            Self::OpenAiResponses(c) => c.endpoint_url(),
+            Self::GeminiNative(c) => c.endpoint_url(),
             Self::Anthropic(c) => c.endpoint_url(),
+            Self::Fake(c) => c.endpoint_url(),
         }
     }
 
@@ -53,7 +100,10 @@ impl CuaClient {
     ) -> Value {
         match self {
             Self::OpenAiCompat(c) => c.build_request_body_with_thinking(messages, enable_thinking),
+            Self::OpenAiResponses(c) => c.build_request_body(messages, enable_thinking),
+            Self::GeminiNative(c) => c.build_request_body(messages, enable_thinking),
             Self::Anthropic(c) => c.build_request_body(messages),
+            Self::Fake(c) => c.build_request_body(messages, enable_thinking),
         }
     }
 
@@ -81,8 +131,63 @@ impl CuaClient {
                 )
                 .await
             }
+            Self::OpenAiResponses(c) => {
+                c.stream_turn(
+                    turn_index,
+                    frame,
+                    messages,
+                    enable_thinking,
+                    cancel,
+                    sink,
+                )
+                .await
+            }
+            Self::GeminiNative(c) => {
+                c.stream_turn(
+                    turn_index,
+                    frame,
+                    messages,
+                    enable_thinking,
+                    cancel,
+                    sink,
+                )
+                .await
+            }
             Self::Anthropic(c) => c.stream_turn(turn_index, frame, messages, cancel, sink).await,
+            Self::Fake(c) => c.stream_turn(turn_index, frame, messages, cancel, sink).await,
         }
+    }
+}
+
+#[async_trait]
+impl CuaProvider for CuaClient {
+    fn provider_id(&self) -> ProviderId {
+        CuaClient::provider_id(self)
+    }
+
+    fn model(&self) -> &str {
+        CuaClient::model(self)
+    }
+
+    fn endpoint_url(&self) -> &str {
+        CuaClient::endpoint_url(self)
+    }
+
+    fn build_request_body(&self, messages: Vec<Value>, enable_thinking: bool) -> Value {
+        self.build_request_body_with_thinking(messages, enable_thinking)
+    }
+
+    async fn stream_turn(
+        &self,
+        turn_index: usize,
+        frame: &CuaFrameInput,
+        messages: Vec<Value>,
+        enable_thinking: bool,
+        cancel: CancellationToken,
+        sink: &mut dyn CuaDeltaSink,
+    ) -> Result<CuaStreamOutcome> {
+        self.stream_turn_with_thinking(turn_index, frame, messages, enable_thinking, cancel, sink)
+            .await
     }
 }
 
@@ -227,65 +332,6 @@ EXECUTION STRATEGY — MULTI-STEP BURSTS VS CLOSED-LOOP VISUAL VERIFICATION:
      finish
 "#;
 
-/// Async consumer of incremental `delta.content` chunks from a streaming CUA provider.
-#[async_trait]
-pub trait CuaDeltaSink: Send {
-    async fn on_delta(&mut self, delta: &str) -> Result<()>;
-}
-
-/// Adapter wrapping a synchronous `FnMut(&str) -> Result<()>` closure into a `CuaDeltaSink`.
-pub struct FnDeltaSink<F>(pub F);
-
-#[async_trait]
-impl<F> CuaDeltaSink for FnDeltaSink<F>
-where
-    F: FnMut(&str) -> Result<()> + Send,
-{
-    async fn on_delta(&mut self, delta: &str) -> Result<()> {
-        (self.0)(delta)
-    }
-}
-
-/// Input screenshot frame and metadata for one CUA inference turn.
-#[derive(Clone, Debug)]
-pub struct CuaFrameInput {
-    pub width: u32,
-    pub height: u32,
-    pub capture_ntp_ms: i64,
-    pub jpeg_bytes: Vec<u8>,
-}
-
-/// Sub-millisecond latency and token cache telemetry for a single CUA turn.
-#[derive(Clone, Debug, Default, Serialize, Deserialize)]
-pub struct CuaTurnTelemetry {
-    pub turn_index: usize,
-    pub width: u32,
-    pub height: u32,
-    pub capture_ntp_ms: i64,
-    pub ttft_ms: Option<f64>,
-    pub first_line_ms: Option<f64>,
-    pub total_ms: f64,
-    pub prompt_tokens: u32,
-    pub completion_tokens: u32,
-    pub cached_tokens: u32,
-    pub image_tokens: u32,
-    pub reasoning_tokens: u32,
-    pub chunk_count: usize,
-}
-
-/// Result of streaming a single CUA turn.
-#[derive(Clone, Debug)]
-pub enum CuaStreamOutcome {
-    Completed {
-        raw_content: String,
-        telemetry: CuaTurnTelemetry,
-    },
-    Cancelled {
-        partial_content: String,
-        telemetry: CuaTurnTelemetry,
-    },
-}
-
 #[derive(Clone, Debug)]
 struct CompletedCuaTurn {
     turn_index: usize,
@@ -316,6 +362,7 @@ pub struct CuaConversationHistory {
     sliding_window_images: usize,
     turns: Vec<CompletedCuaTurn>,
     pending_task_transition_notice: Option<String>,
+    pending_loop_hint: Option<String>,
 }
 
 impl CuaConversationHistory {
@@ -339,7 +386,12 @@ impl CuaConversationHistory {
             sliding_window_images: sliding_window_images.max(1),
             turns: Vec::new(),
             pending_task_transition_notice: None,
+            pending_loop_hint: None,
         }
+    }
+
+    pub fn set_pending_loop_hint(&mut self, hint: Option<String>) {
+        self.pending_loop_hint = hint.filter(|s| !s.trim().is_empty());
     }
 
     pub fn set_coord_space(&mut self, coord_space: ResolvedCoordSpace) {
@@ -414,10 +466,15 @@ impl CuaConversationHistory {
             .collect();
         self.set_authoritative_transcript(authoritative_transcript);
         if !self.turns.is_empty() {
+            let fenced_prev = fence_untrusted_text(
+                "PREVIOUS_TASK_SUMMARY",
+                &format!("Previous task: {prev_goal} ({previous_task_outcome})"),
+            );
             self.pending_task_transition_notice = Some(format!(
-                "[New User Request in Ongoing Session — Previous task \"{prev_goal}\" ({previous_task_outcome}). All prior screenshots, actions, and visual observations remain in your conversation context above; reuse exact details you already saw whenever relevant.]"
+                "[New User Request in Ongoing Session — All prior screenshots, actions, and visual observations remain in your conversation context above; reuse exact details you already saw whenever relevant.]\n{fenced_prev}"
             ));
         }
+        self.pending_loop_hint = None;
     }
 
     pub fn goal(&self) -> &str {
@@ -440,10 +497,14 @@ impl CuaConversationHistory {
         if let Some(notice) = self.pending_task_transition_notice.as_deref() {
             sections.push(notice.to_owned());
         }
+        if let Some(loop_hint) = self.pending_loop_hint.as_deref() {
+            sections.push(loop_hint.to_owned());
+        }
         sections.push(format!("Task Goal: {}", self.goal));
         if let Some(tr) = self.authoritative_transcript.as_deref() {
             if tr != self.goal {
-                sections.push(format!("Authoritative User Speech Transcript: {tr}"));
+                let fenced_tr = fence_untrusted_text("USER_SPEECH_TRANSCRIPT", tr);
+                sections.push(format!("Authoritative User Speech Transcript:\n{fenced_tr}"));
             }
         }
         if let Some(criteria) = self.completion_criteria.as_deref() {
@@ -462,7 +523,8 @@ impl CuaConversationHistory {
         }
         if let Some(ctx) = self.session_context.as_deref() {
             let clean_ctx = sanitize_host_session_context(ctx);
-            sections.push(format!("Host Session Context:\n{clean_ctx}"));
+            let fenced_ctx = fence_untrusted_text("HOST_SESSION_CONTEXT", &clean_ctx);
+            sections.push(format!("Host Session Context:\n{fenced_ctx}"));
             if clean_ctx.contains("Display IDs in thumbnail order") {
                 sections.push(
                     "Multi-Display Active: Large view on the left follows the mouse (red thumbnail outline marks the current mouse display). Thumbnails on the right may be stale or gray; click a thumbnail (`moveX,Y` then `click left`) alone in a turn to peek that display and wait for a fresh picture, then move inside the large view to operate on that display.".to_owned(),
@@ -600,6 +662,7 @@ impl CuaConversationHistory {
             execution_outcome: execution_outcome.into(),
         });
         self.pending_task_transition_notice = None;
+        self.pending_loop_hint = None;
 
         // Drop base64 JPEGs older than `K - 1` retained history slots so memory stays bounded.
         let keep_prev_images = self.sliding_window_images.saturating_sub(1);
@@ -899,6 +962,7 @@ mod tests {
         assert_eq!(messages[0]["role"], "system");
         assert_eq!(messages[0]["content"], CUA_SYSTEM_PROMPT);
         assert!(turn_prompt.contains("Host Session Context:"));
+        assert!(turn_prompt.contains("<<<UNTRUSTED HOST_SESSION_CONTEXT START"));
         assert!(turn_prompt.contains("1=(0,0,1512,982) SIZE=12.5"));
         assert!(turn_prompt.contains("2=(-174,-1080,1746,0) SIZE=9.8"));
         assert!(turn_prompt.contains("Multi-Display Active:"));

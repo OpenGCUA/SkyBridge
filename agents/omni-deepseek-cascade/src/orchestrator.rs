@@ -11,23 +11,23 @@ use crate::omni_client::{
     UiTaskIntent,
 };
 use crate::providers::{ResolvedCoordSpace, VoiceProtocol};
+use crate::stt_client::build_stt_provider;
 use anyhow::Result;
 use async_trait::async_trait;
 use sky_bridge_protocol::{
-    truncate_utf8_bytes, BootstrapSessionOffer, ClientEvent, DecodedVideoFrame,
-    MAX_SPOKEN_SUMMARY_BYTES, OgTurnStreamer, Point, SessionHandle, SkyBridgeAgentBackend,
-    SkyBridgeSessionHandler, TaskRecord, TaskSource,
+    truncate_utf8_bytes, BootstrapSessionOffer, DecodedVideoFrame, MAX_SPOKEN_SUMMARY_BYTES, Point,
+    SessionHandle, SkyBridgeAgentBackend, SkyBridgeSessionHandler, TaskRecord, TaskSource,
 };
 use sky_bridge_server_kit::{
-    format_execution_outcome, parse_offer_notes_config, AdaptiveFrameSampler,
-    HttpSidecarTtsObserver, TtsObserver,
+    ActiveTurnExecution, AdaptiveFrameSampler, AgentInputEvent, AgentKitBackend,
+    AgentSessionContext, EnergyVad, HttpSidecarTtsObserver, LocalSafetyGate, LoopGuard, LoopStatus,
+    SafetyDecision, SafetyGate, SkyBridgeAgent, SttProvider, TtsObserver,
 };
 use std::collections::{BTreeMap, VecDeque};
-use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, OnceLock, Weak};
 use std::time::{Duration, Instant};
-use tokio::sync::{Mutex, Notify};
+use tokio::sync::{mpsc, Mutex, Notify};
 use tokio_util::sync::CancellationToken;
 use tracing::{debug, info, trace, warn};
 
@@ -36,18 +36,93 @@ const OMNI_THUMBNAIL_MAX_WIDTH: u32 = 1056;
 const OMNI_THUMBNAIL_QUALITY: u8 = 80;
 const MAX_MULTI_CLAUSE_IDLE_WAIT: Duration = Duration::from_secs(12);
 
-/// Pure dual-model `SkyBridgeAgentBackend` built on `sky-bridge-server-kit` (100% decoupled from
-/// `sky-bridge` proxy & OS audio drivers).
-pub struct CascadeOrchestratorBackend {
+/// High-level `SkyBridgeAgent` implementation dogfooding `sky-bridge-server-kit`'s
+/// `AgentSessionContext`, `AgentKitBackend`, 4-lane CUA/STT/SafetyGate/LoopGuard abstractions,
+/// and `AdaptiveFrameSampler`.
+pub struct CascadeAgent {
     config: Arc<AgentServerConfig>,
     cua: CuaClient,
-    sampler: AdaptiveFrameSampler,
-    tts_sidecar: Option<Arc<dyn TtsObserver>>,
+    stt: Option<Arc<dyn SttProvider>>,
+    safety_gate: Arc<dyn SafetyGate>,
+}
+
+impl CascadeAgent {
+    pub fn new(config: AgentServerConfig) -> Result<Self> {
+        let cua = CuaClient::new(&config)?;
+        let stt = build_stt_provider(&config)?;
+        Ok(Self {
+            config: Arc::new(config),
+            cua,
+            stt,
+            safety_gate: Arc::new(LocalSafetyGate::new()),
+        })
+    }
+
+    pub fn config(&self) -> &AgentServerConfig {
+        &self.config
+    }
+}
+
+#[async_trait]
+impl SkyBridgeAgent for CascadeAgent {
+    async fn run_session(
+        &self,
+        ctx: AgentSessionContext,
+        mut events: mpsc::UnboundedReceiver<AgentInputEvent>,
+    ) -> Result<()> {
+        let session_id = ctx.session_id().to_owned();
+        let reasoning_effort = ctx.capabilities().reasoning_effort.clone();
+        let static_thinking =
+            DeepSeekCuaClient::reasoning_effort_enables_thinking(&reasoning_effort);
+        let orchestrator = SessionOrchestrator::new(
+            ctx,
+            self.config.clone(),
+            self.cua.clone(),
+            self.stt.clone(),
+            self.safety_gate.clone(),
+        )?;
+        info!(
+            stage = "session_initialized",
+            unix_ms = unix_now_ms(),
+            session_id = %session_id,
+            provider = self.config.provider.as_str(),
+            voice_provider = self.config.voice_provider.as_str(),
+            voice_protocol = self.config.voice_protocol.as_str(),
+            stt_backend = self.config.stt_backend.map(|b| b.as_str()),
+            omni_model = %self.config.omni_model,
+            cua_model = %self.config.cua_model,
+            coord_space = ?self.config.resolved_coord_space(),
+            reasoning_effort = %reasoning_effort,
+            adaptive_thinking_enabled = true,
+            static_thinking_hint = static_thinking,
+            "Skydive multi-provider agent session initialized"
+        );
+
+        let mut close_reason = "event_stream_ended".to_owned();
+        while let Some(event) = events.recv().await {
+            if let AgentInputEvent::SessionClosed { reason } = event {
+                close_reason = reason;
+                break;
+            }
+            if let Err(err) = orchestrator.handle_agent_event(event).await {
+                let scrubbed = self.config.redact(&err.to_string());
+                warn!(session_id = %session_id, error = %scrubbed, "error handling AgentInputEvent");
+            }
+        }
+
+        orchestrator.shutdown(&close_reason).await;
+        Ok(())
+    }
+}
+
+/// Pure multi-provider `SkyBridgeAgentBackend` wrapping `sky_bridge_server_kit::AgentKitBackend`
+/// (100% decoupled from `sky-bridge` proxy & OS audio drivers).
+pub struct CascadeOrchestratorBackend {
+    kit_backend: AgentKitBackend<CascadeAgent>,
 }
 
 impl CascadeOrchestratorBackend {
     pub fn new(config: AgentServerConfig) -> Result<Self> {
-        let cua = CuaClient::new(&config)?;
         let sampler = AdaptiveFrameSampler::new(
             config.frame_settle_threshold,
             config.max_settle_ms,
@@ -58,16 +133,15 @@ impl CascadeOrchestratorBackend {
             .bridge_sidecar_url
             .as_deref()
             .map(|url| HttpSidecarTtsObserver::new(url) as Arc<dyn TtsObserver>);
-        Ok(Self {
-            config: Arc::new(config),
-            cua,
-            sampler,
-            tts_sidecar,
-        })
+        let trace_dir = config.trace_dir.clone();
+        let agent = Arc::new(CascadeAgent::new(config)?);
+        let kit_backend =
+            AgentKitBackend::new(agent, sampler, tts_sidecar).with_trace_dir(trace_dir);
+        Ok(Self { kit_backend })
     }
 
     pub fn config(&self) -> &AgentServerConfig {
-        &self.config
+        self.kit_backend.agent().config()
     }
 }
 
@@ -79,33 +153,9 @@ impl SkyBridgeAgentBackend for CascadeOrchestratorBackend {
         offer: BootstrapSessionOffer,
         handle: SessionHandle,
     ) -> Result<Arc<dyn SkyBridgeSessionHandler>> {
-        let reasoning_effort = offer.reasoning_effort.clone();
-        let static_thinking =
-            DeepSeekCuaClient::reasoning_effort_enables_thinking(&reasoning_effort);
-        let orchestrator = SessionOrchestrator::new(
-            session_id.clone(),
-            offer,
-            handle,
-            self.config.clone(),
-            self.cua.clone(),
-            self.sampler.clone(),
-            self.tts_sidecar.clone(),
-        )?;
-        info!(
-            stage = "session_initialized",
-            unix_ms = unix_now_ms(),
-            session_id = %session_id,
-            provider = self.config.provider.as_str(),
-            voice_protocol = self.config.voice_protocol.as_str(),
-            omni_model = %self.config.omni_model,
-            cua_model = %self.config.cua_model,
-            coord_space = ?self.config.resolved_coord_space(),
-            reasoning_effort = %reasoning_effort,
-            adaptive_thinking_enabled = true,
-            static_thinking_hint = static_thinking,
-            "Skydive multi-provider agent session initialized"
-        );
-        Ok(Arc::new(ArcSessionHandler(orchestrator)))
+        self.kit_backend
+            .on_session_started(session_id, offer, handle)
+            .await
     }
 }
 
@@ -176,7 +226,6 @@ struct TrackedTask {
 
 struct OrchestratorState {
     session_ready: bool,
-    pending_bootstrap_prompt: Option<(String, Option<String>)>,
     generation_epoch: u64,
     active_run: Option<ActiveCuaRun>,
     pre_ttft_verify_cancel: Option<(CancellationToken, Arc<AtomicBool>)>,
@@ -194,27 +243,18 @@ struct OrchestratorState {
     last_omni_thumb_ntp_ms: Option<i64>,
     next_telemetry_frame_id: u64,
     turn_telemetries: Vec<DeepSeekTurnTelemetry>,
-    turn_peer_errors: Vec<String>,
-    /// Observed upper-bound clock offset `(mac_capture_ntp_ms - server_unix_ms)` derived from
-    /// incoming `STIME\x03` video frames. Used to compute exact post-execution Mac NTP causal fences.
-    mac_ntp_offset_ms: Option<i64>,
+    /// Energy-based VAD state used when `VoiceProtocol::Stt` is active.
+    stt_vad: EnergyVad,
 }
 
-/// Per-session orchestrator bridging WebRTC events, `OmniRealtimeClient`, `CuaClient`,
-/// native `Skydive.app` floating screen notes + `SkydiveNotesWindow`, and Bridge speaker playout.
+/// Per-session orchestrator bridging `AgentSessionContext`, `OmniRealtimeClient`, `CuaClient`,
+/// pluggable `SttProvider` + `EnergyVad`, `SafetyGate`, `LoopGuard`, and `SessionModelTracer`.
 pub struct SessionOrchestrator {
-    session_id: String,
-    frame_telemetry_enabled: bool,
-    reasoning_effort: String,
-    session_context: Option<String>,
-    enabled_symbolic_hotkeys: Option<Vec<String>>,
-    notes_save_dir: Option<PathBuf>,
-    default_text1_size: f64,
-    handle: SessionHandle,
+    ctx: AgentSessionContext,
     config: Arc<AgentServerConfig>,
     cua: CuaClient,
-    sampler: AdaptiveFrameSampler,
-    tts_sidecar: Option<Arc<dyn TtsObserver>>,
+    stt: Option<Arc<dyn SttProvider>>,
+    safety_gate: Arc<dyn SafetyGate>,
     tracer: Option<SessionModelTracer>,
     omni: OnceLock<OmniRealtimeClient>,
     subgoal_notify: Arc<Notify>,
@@ -229,11 +269,8 @@ struct WeakOmniBridge {
 impl OmniSessionBridge for WeakOmniBridge {
     async fn on_tts_pcm24k_mono(&self, samples: Vec<i16>) {
         if let Some(orch) = self.target.upgrade() {
-            if let Some(sidecar) = orch.tts_sidecar.as_ref() {
-                sidecar.on_tts_pcm24k(&samples);
-            }
-            if let Err(err) = orch.handle.push_tts_pcm24k_mono(&samples).await {
-                debug!(%err, "failed pushing 24kHz TTS samples to SessionHandle");
+            if let Err(err) = orch.ctx.send_tts_pcm24k(&samples).await {
+                debug!(%err, "failed pushing 24kHz TTS samples to AgentSessionContext");
             }
         }
     }
@@ -242,8 +279,8 @@ impl OmniSessionBridge for WeakOmniBridge {
         if let Some(orch) = self.target.upgrade() {
             let pill = truncate_for_hud_pill(&stash);
             let _ = orch
-                .handle
-                .update_cursor_label(HUD_STATUS_LABEL_ID, Some(&pill))
+                .ctx
+                .set_cursor_pill(HUD_STATUS_LABEL_ID, Some(&pill))
                 .await;
         }
     }
@@ -259,52 +296,26 @@ impl OmniSessionBridge for WeakOmniBridge {
 
 impl SessionOrchestrator {
     pub fn new(
-        session_id: String,
-        offer: BootstrapSessionOffer,
-        handle: SessionHandle,
+        ctx: AgentSessionContext,
         config: Arc<AgentServerConfig>,
         cua: CuaClient,
-        sampler: AdaptiveFrameSampler,
-        tts_sidecar: Option<Arc<dyn TtsObserver>>,
+        stt: Option<Arc<dyn SttProvider>>,
+        safety_gate: Arc<dyn SafetyGate>,
     ) -> Result<Arc<Self>> {
-        let initial_bootstrap = offer
-            .input
-            .as_ref()
-            .map(|parts| parts.join("\n").trim().to_owned())
-            .filter(|s| !s.is_empty())
-            .map(|text| (text, offer.submission_id.clone()));
-        let session_context = {
-            let trimmed = offer.context.trim();
-            if trimmed.is_empty() {
-                None
-            } else {
-                Some(trimmed.to_owned())
-            }
-        };
-        let (notes_save_dir, default_text1_size) =
-            parse_offer_notes_config(session_context.as_deref());
-        let enabled_symbolic_hotkeys = offer.enabled_symbolic_hotkeys();
-        let tracer = SessionModelTracer::spawn_if_enabled(&config, &session_id, &offer);
+        let tracer =
+            SessionModelTracer::spawn_if_enabled(&config, ctx.session_id(), ctx.raw_offer());
 
         let orch = Arc::new(Self {
-            session_id,
-            frame_telemetry_enabled: offer.frame_telemetry.unwrap_or(false),
-            reasoning_effort: offer.reasoning_effort.clone(),
-            session_context,
-            enabled_symbolic_hotkeys,
-            notes_save_dir,
-            default_text1_size,
-            handle,
+            ctx,
             config: config.clone(),
             cua,
-            sampler,
-            tts_sidecar,
+            stt,
+            safety_gate,
             tracer: tracer.clone(),
             omni: OnceLock::new(),
             subgoal_notify: Arc::new(Notify::new()),
             state: Mutex::new(OrchestratorState {
                 session_ready: false,
-                pending_bootstrap_prompt: initial_bootstrap,
                 generation_epoch: 0,
                 active_run: None,
                 pre_ttft_verify_cancel: None,
@@ -320,8 +331,7 @@ impl SessionOrchestrator {
                 last_omni_thumb_ntp_ms: None,
                 next_telemetry_frame_id: 1,
                 turn_telemetries: Vec::new(),
-                turn_peer_errors: Vec::new(),
-                mac_ntp_offset_ms: None,
+                stt_vad: EnergyVad::default(),
             }),
         });
 
@@ -337,6 +347,10 @@ impl SessionOrchestrator {
         Ok(orch)
     }
 
+    fn session_id(&self) -> &str {
+        self.ctx.session_id()
+    }
+
     fn omni(&self) -> &OmniRealtimeClient {
         self.omni
             .get()
@@ -345,6 +359,16 @@ impl SessionOrchestrator {
 
     pub async fn recorded_telemetries(&self) -> Vec<DeepSeekTurnTelemetry> {
         self.state.lock().await.turn_telemetries.clone()
+    }
+
+    async fn shutdown(&self, reason: &str) {
+        self.preempt_immediately(PreemptReason::SessionClosed, false, None)
+            .await;
+        self.omni().shutdown();
+        if let Some(tracer) = self.tracer.as_ref() {
+            tracer.flush_and_close().await;
+        }
+        info!(session_id = %self.session_id(), %reason, "Skydive agent session closed");
     }
 
     /// Execute instant preemption on explicit cancellation/interruption sources:
@@ -393,10 +417,7 @@ impl SessionOrchestrator {
         // to Qwen-Omni on `InputNack` (physical cursor movement must not abort live voice/tool turns;
         // audio interruptions arrive separately via `speech_started` / `audio.clear`).
         if was_running || !matches!(reason, PreemptReason::InputNack) {
-            if let Some(sidecar) = self.tts_sidecar.as_ref() {
-                sidecar.on_tts_flush();
-            }
-            self.handle.clear_tts_queue();
+            self.ctx.clear_tts();
         }
         // CRITICAL (#106 fix + real-hardware 30 Hz InputNack isolation): Never send `response.cancel`
         // to Qwen-Omni on `VoiceControlIntent`, `SpeechBargeInOnTypedTask`, or `InputNack`.
@@ -409,16 +430,16 @@ impl SessionOrchestrator {
             self.omni().cancel_response();
         }
         if should_fence {
-            let fence_ntp = self.handle.mark_nack_fence();
+            let fence_ntp = self.ctx.handle().mark_nack_fence();
             trace!(
-                session_id = %self.session_id,
+                session_id = %self.session_id(),
                 reason = reason.as_str(),
                 fence_ntp,
                 "advanced +51 ms post-interruption frame freshness fence"
             );
         }
         if was_running || matches!(reason, PreemptReason::CommandInterrupted) {
-            if let Err(err) = self.handle.abort_in_flight().await {
+            if let Err(err) = self.ctx.handle().abort_in_flight().await {
                 debug!(%err, "abort_in_flight during preemption returned benign error");
             }
             if matches!(
@@ -427,7 +448,7 @@ impl SessionOrchestrator {
                     | PreemptReason::NewTypedPrompt
                     | PreemptReason::AudioClear
             ) {
-                let _ = self.handle.send_stop().await;
+                let _ = self.ctx.handle().send_stop().await;
             }
         }
 
@@ -435,7 +456,7 @@ impl SessionOrchestrator {
             trace!(
                 stage = "preempt_idle_nack",
                 unix_ms = unix_now_ms(),
-                session_id = %self.session_id,
+                session_id = %self.session_id(),
                 preempt_latency_us = started.elapsed().as_micros() as u64,
                 "updated frame freshness fence on idle computer.input.nack"
             );
@@ -443,7 +464,7 @@ impl SessionOrchestrator {
             info!(
                 stage = "preempt_executed",
                 unix_ms = unix_now_ms(),
-                session_id = %self.session_id,
+                session_id = %self.session_id(),
                 reason = reason.as_str(),
                 was_running,
                 preempt_latency_us = started.elapsed().as_micros() as u64,
@@ -471,27 +492,19 @@ impl SessionOrchestrator {
         }
 
         let title = derive_task_title(&trimmed_goal);
-        let request_text = match source {
-            TaskSource::SpokenSummary => {
-                truncate_utf8_bytes(&trimmed_goal, MAX_SPOKEN_SUMMARY_BYTES)
-            }
-            TaskSource::Typed => trimmed_goal.clone(),
-        };
-
-        let task_id = self.handle.allocate_task_id().await;
-        let record = TaskRecord::new_active(
-            task_id,
-            title.clone(),
-            request_text,
-            source,
-            submission_id,
-        );
-        self.handle
-            .upsert_task(record, origin_event_id.clone())
+        let task_id = self
+            .ctx
+            .start_task(
+                title.clone(),
+                &trimmed_goal,
+                source,
+                submission_id,
+                origin_event_id.clone(),
+            )
             .await?;
         let _ = self
-            .handle
-            .update_cursor_label(HUD_STATUS_LABEL_ID, Some(&title))
+            .ctx
+            .set_cursor_pill(HUD_STATUS_LABEL_ID, Some(&title))
             .await;
 
         let cancel = CancellationToken::new();
@@ -525,12 +538,18 @@ impl SessionOrchestrator {
                     self.config.sliding_window_images,
                 );
                 history.set_authoritative_transcript(authoritative_transcript);
-                history.set_session_context(self.session_context.clone());
-                history.set_enabled_symbolic_hotkeys(self.enabled_symbolic_hotkeys.clone());
+                let raw_ctx = self.ctx.offer_context().trim();
+                history.set_session_context(if raw_ctx.is_empty() {
+                    None
+                } else {
+                    Some(raw_ctx.to_owned())
+                });
+                history.set_enabled_symbolic_hotkeys(
+                    self.ctx.capabilities().enabled_symbolic_hotkeys.clone(),
+                );
                 history.set_coord_space(self.config.resolved_coord_space());
                 st.cua_history = Some(history);
             }
-            st.turn_peer_errors.clear();
             let clear_auto = std::mem::replace(&mut st.has_auto_screen_note, false);
             st.generation_epoch += 1;
             let epoch = st.generation_epoch;
@@ -558,14 +577,14 @@ impl SessionOrchestrator {
         };
 
         if clear_prev_auto_note {
-            let _ = self.handle.clear_annotations(None).await;
+            let _ = self.ctx.clear_annotations().await;
         }
 
         let orch = Arc::clone(self);
         tokio::spawn(async move {
             if let Err(err) = orch.run_cua_loop(epoch, cancel).await {
                 let scrubbed = orch.config.redact(&err.to_string());
-                warn!(session_id = %orch.session_id, epoch, error = %scrubbed, "CUA execution loop ended with error");
+                warn!(session_id = %orch.session_id(), epoch, error = %scrubbed, "CUA execution loop ended with error");
                 orch.fail_task_if_current(epoch, &scrubbed).await;
             }
         });
@@ -644,17 +663,17 @@ impl SessionOrchestrator {
         info!(
             stage = "cua_subgoal_enqueued",
             unix_ms = unix_now_ms(),
-            session_id = %self.session_id,
+            session_id = %self.session_id(),
             task_id = record.id,
             queue_depth,
             appended_subgoal = %trimmed,
             "appended mid-utterance clause to active CUA task queue without preemption"
         );
 
-        let _ = self.handle.upsert_task(record.clone(), origin_ev).await;
+        let _ = self.ctx.handle().upsert_task(record.clone(), origin_ev).await;
         let _ = self
-            .handle
-            .update_cursor_label(HUD_STATUS_LABEL_ID, Some(&record.title))
+            .ctx
+            .set_cursor_pill(HUD_STATUS_LABEL_ID, Some(&record.title))
             .await;
         self.subgoal_notify.notify_waiters();
         Ok(true)
@@ -702,15 +721,15 @@ impl SessionOrchestrator {
         };
 
         let _ = self
-            .handle
-            .update_cursor_label(HUD_STATUS_LABEL_ID, Some(&title))
+            .ctx
+            .set_cursor_pill(HUD_STATUS_LABEL_ID, Some(&title))
             .await;
 
         let orch = Arc::clone(self);
         tokio::spawn(async move {
             if let Err(err) = orch.run_cua_loop(epoch, cancel).await {
                 let scrubbed = orch.config.redact(&err.to_string());
-                warn!(session_id = %orch.session_id, epoch, error = %scrubbed, "resumed CUA loop ended with error");
+                warn!(session_id = %orch.session_id(), epoch, error = %scrubbed, "resumed CUA loop ended with error");
                 orch.fail_task_if_current(epoch, &scrubbed).await;
             }
         });
@@ -725,6 +744,9 @@ impl SessionOrchestrator {
         let mut consecutive_parse_error_turns = 0usize;
         let mut consecutive_interrupted_turns = 0usize;
         let mut subgoal_turn_count = 0usize;
+        let mut loop_guard = LoopGuard::default();
+        let mut prev_action_luma: Option<[u8; 64 * 36]> = None;
+        let mut prev_action_commands: Option<Vec<String>> = None;
 
         for _step in 0..max_turns {
             if cancel.is_cancelled() {
@@ -746,12 +768,53 @@ impl SessionOrchestrator {
             };
 
             let Some(sampled) = self
-                .sampler
-                .sample_turn_frame(&self.handle, prev_turn_ntp_ms, &cancel)
+                .ctx
+                .sample_settled_frame(prev_turn_ntp_ms, &cancel)
                 .await?
             else {
                 return Ok(());
             };
+
+            let current_luma = sampled.frame.luma_64x36();
+            if let Some(prev_cmds) = prev_action_commands.take() {
+                let post_action_delta = prev_action_luma
+                    .as_ref()
+                    .map(|old| DecodedVideoFrame::mean_l1_diff_64x36(old, &current_luma))
+                    .or(sampled.last_l1_delta);
+                match loop_guard.record_turn(&prev_cmds, post_action_delta) {
+                    LoopStatus::Continue => {}
+                    LoopStatus::WarnRepeat { count } => {
+                        warn!(
+                            session_id = %self.session_id(),
+                            task_id,
+                            repeat_count = count,
+                            ?post_action_delta,
+                            "LoopGuard detected repeated identical turn with negligible visual change; injecting anti-repeat hint"
+                        );
+                        let mut st = self.state.lock().await;
+                        if let Some(history) = st.cua_history.as_mut() {
+                            history.set_pending_loop_hint(Some(
+                                "LoopGuard Hint: Your previous command sequence repeated without producing a visible screen change. Try a different coordinate, scroll, keyboard shortcut, or inspect if the target is already in the desired state.".to_owned(),
+                            ));
+                        }
+                    }
+                    LoopStatus::AbortStuck { count } => {
+                        warn!(
+                            session_id = %self.session_id(),
+                            task_id,
+                            repeat_count = count,
+                            ?post_action_delta,
+                            "LoopGuard aborting stuck CUA task"
+                        );
+                        self.fail_task_if_current(
+                            epoch,
+                            "Stopped automatically: repeated identical actions produced no visible screen change (stuck loop detected).",
+                        )
+                        .await;
+                        return Ok(());
+                    }
+                }
+            }
 
             let cua_frame = CuaFrameInput {
                 width: sampled.frame.width,
@@ -785,16 +848,12 @@ impl SessionOrchestrator {
                     }
 
                     // Intermediate Verification Coalescing (#106 fix):
-                    // When an action sub-goal finishes (`subgoal_turn_count > 0`) and `pending_subgoals`
-                    // ALREADY has a queued `Append` clause waiting, skip the standalone intermediate
-                    // `is_verification` turn and advance directly to the coalesced `Append` sub-goal
-                    // on the fresh settled post-action frame (verifying once at the end of the task)!
                     if subgoal_turn_count > 0 && !task.pending_subgoals.is_empty() {
                         let coalesced = drain_and_coalesce_subgoals(&mut task.pending_subgoals);
                         info!(
                             stage = "cua_subgoal_dequeued",
                             unix_ms = unix_now_ms(),
-                            session_id = %self.session_id,
+                            session_id = %self.session_id(),
                             task_id = task.task_id,
                             skipped_intermediate_verify = true,
                             coalesced_subgoal = %coalesced.goal,
@@ -806,6 +865,7 @@ impl SessionOrchestrator {
                         subgoal_turn_count = 0;
                         consecutive_empty_turns = 0;
                         consecutive_parse_error_turns = 0;
+                        loop_guard.reset();
                         coalesced_next = Some(coalesced);
                     }
                     task.active_subgoal.clone()
@@ -823,7 +883,7 @@ impl SessionOrchestrator {
 
                 let is_verify = subgoal_turn_count > 0;
                 let enable_thinking = DeepSeekCuaClient::select_adaptive_thinking(
-                    &self.reasoning_effort,
+                    &self.ctx.capabilities().reasoning_effort,
                     &subgoal,
                     is_verify,
                 );
@@ -833,7 +893,6 @@ impl SessionOrchestrator {
                     .expect("cua_history initialized in start_or_replace_cua_task");
                 let idx = history.next_turn_index();
                 let (p, u, m) = history.build_messages(&cua_frame);
-                st.turn_peer_errors.clear();
 
                 let (tc, guard) = if is_verify {
                     let vc = cancel.child_token();
@@ -842,7 +901,7 @@ impl SessionOrchestrator {
                     (vc.clone(), Some((armed, vc)))
                 } else {
                     st.pre_ttft_verify_cancel = None;
-                    (cancel.clone(), None)
+                    (cancel.child_token(), None)
                 };
 
                 (subgoal, is_verify, enable_thinking, idx, p, u, m, tc, guard)
@@ -857,7 +916,7 @@ impl SessionOrchestrator {
             info!(
                 stage = "cua_turn_start",
                 unix_ms = turn_started_unix_ms,
-                session_id = %self.session_id,
+                session_id = %self.session_id(),
                 task_id,
                 turn = turn_index,
                 provider = self.config.provider.as_str(),
@@ -871,15 +930,15 @@ impl SessionOrchestrator {
                 "starting visual CUA turn"
             );
 
-            let mut streamer = self
-                .handle
-                .new_og_turn_streamer(sampled.frame.capture_ntp_ms);
+            let mut active_turn = self.ctx.begin_og_turn(sampled.frame.capture_ntp_ms);
             let mut delta_sink = LiveOgStreamerSink::new(
-                &mut streamer,
+                &mut active_turn,
                 pre_ttft_guard,
+                turn_cancel.clone(),
                 self.config.resolved_coord_space(),
                 cua_frame.width,
                 cua_frame.height,
+                self.safety_gate.clone(),
             );
 
             let stream_outcome = self
@@ -926,10 +985,48 @@ impl SessionOrchestrator {
                 }
             };
 
-            let (raw_content, telemetry) = match stream_outcome {
+            // Check SafetyGate deny before processing any trailing output or normal cancellation!
+            if let Some(deny_reason) = delta_sink.take_safety_denied() {
+                let check_id = format!("safety_t{task_id}_{turn_index}");
+                let _ = self.ctx.send_safety_started(&check_id).await;
+                let _ = self
+                    .ctx
+                    .send_safety_finished(&check_id, "denied", Some(&deny_reason))
+                    .await;
+                let _ = self.ctx.handle().abort_in_flight().await;
+                if let (Some(tracer), Some(req_body)) =
+                    (self.tracer.as_ref(), trace_req_body.clone())
+                {
+                    tracer.record_cua_turn(CuaTurnTraceRecord {
+                        unix_ms: turn_started_unix_ms,
+                        task_id,
+                        turn_index,
+                        subgoal: current_subgoal.clone(),
+                        is_verification,
+                        endpoint_url: self.cua.endpoint_url().to_owned(),
+                        frame: cua_frame.clone(),
+                        current_data_url: data_url.clone(),
+                        request_body: req_body,
+                        status: "safety_denied".to_owned(),
+                        raw_response_content: stream_outcome.raw_content().to_owned(),
+                        telemetry: Some(stream_outcome.telemetry().clone()),
+                        client_execution_outcome: format!("safety_denied: {deny_reason}"),
+                        peer_errors: Vec::new(),
+                    });
+                }
+                self.fail_task_if_current(
+                    epoch,
+                    &format!("Safety gate blocked action: {deny_reason}"),
+                )
+                .await;
+                return Ok(());
+            }
+
+            let (raw_content, telemetry, truncated, finish_reason) = match stream_outcome {
                 CuaStreamOutcome::Cancelled {
                     partial_content,
                     telemetry,
+                    ..
                 } => {
                     if let (Some(tracer), Some(req_body)) =
                         (self.tracer.as_ref(), trace_req_body.clone())
@@ -956,19 +1053,16 @@ impl SessionOrchestrator {
                         });
                     }
                     if !cancel.is_cancelled() {
-                        // Cancelled cleanly pre-TTFT (0 DataChannel packets sent) because a new
-                        // `Append` clause arrived while waiting on intermediate verification!
                         {
                             let mut st = self.state.lock().await;
                             if let Some(task) = st.current_task.as_mut() {
-                                // Post-action frame already settled; grab latest frame in 0.0ms!
                                 task.last_turn_ntp_ms = None;
                             }
                         }
                         info!(
                             stage = "cua_intermediate_verify_coalesced",
                             unix_ms = unix_now_ms(),
-                            session_id = %self.session_id,
+                            session_id = %self.session_id(),
                             task_id,
                             turn = turn_index,
                             elapsed_ms = round2(telemetry.total_ms),
@@ -977,44 +1071,81 @@ impl SessionOrchestrator {
                         continue;
                     }
                     debug!(
-                        session_id = %self.session_id,
+                        session_id = %self.session_id(),
                         epoch,
                         turn = turn_index,
                         elapsed_ms = telemetry.total_ms,
                         "CUA stream preempted cleanly"
                     );
-                    let _ = self.handle.abort_in_flight().await;
+                    let _ = self.ctx.handle().abort_in_flight().await;
                     return Ok(());
                 }
                 CuaStreamOutcome::Completed {
                     raw_content,
                     telemetry,
+                    truncated,
+                    finish_reason,
+                    ..
                 } => {
                     debug!(
-                        session_id = %self.session_id,
+                        session_id = %self.session_id(),
                         task_id,
                         turn = turn_index,
+                        truncated,
+                        ?finish_reason,
                         raw_content = %raw_content,
                         "CUA raw og output"
                     );
-                    (raw_content, telemetry)
+                    (raw_content, telemetry, truncated, finish_reason)
                 }
             };
 
             if cancel.is_cancelled() {
-                let _ = self.handle.abort_in_flight().await;
+                let _ = self.ctx.handle().abort_in_flight().await;
                 return Ok(());
             }
 
-            delta_sink.flush().await?;
+            delta_sink.flush(truncated).await?;
+
+            // Re-check SafetyGate deny in case final trailing line (flush on EOF) triggered Deny.
+            if let Some(deny_reason) = delta_sink.take_safety_denied() {
+                let check_id = format!("safety_t{task_id}_{turn_index}");
+                let _ = self.ctx.send_safety_started(&check_id).await;
+                let _ = self
+                    .ctx
+                    .send_safety_finished(&check_id, "denied", Some(&deny_reason))
+                    .await;
+                let _ = self.ctx.handle().abort_in_flight().await;
+                self.fail_task_if_current(
+                    epoch,
+                    &format!("Safety gate blocked action: {deny_reason}"),
+                )
+                .await;
+                return Ok(());
+            }
+
+            let safety_confirmations = delta_sink.take_safety_confirmations();
+            for (idx_c, (label, reason)) in safety_confirmations.iter().enumerate() {
+                let check_id = format!("safety_confirm_t{task_id}_{turn_index}_{idx_c}");
+                let _ = self.ctx.send_safety_started(&check_id).await;
+                let _ = self
+                    .ctx
+                    .send_safety_finished(
+                        &check_id,
+                        "confirm_required",
+                        Some(&format!("{label}: {reason}")),
+                    )
+                    .await;
+            }
+
             let og_parse_errors = delta_sink.take_parse_errors();
-            let summary = streamer
+            let discarded_truncated_tail = delta_sink.take_truncated_discarded_tail();
+            let emitted_og_lines = delta_sink.take_emitted_lines();
+            let receipt = active_turn
                 .finish_with_timeout(Duration::from_secs(10))
                 .await?;
-            let mut turn_peer_errors = {
-                let mut st = self.state.lock().await;
-                std::mem::take(&mut st.turn_peer_errors)
-            };
+            let summary = receipt.summary;
+            let mut turn_peer_errors = receipt.peer_errors;
             turn_peer_errors.extend(og_parse_errors.iter().cloned());
 
             let stream_span_ms = telemetry
@@ -1024,7 +1155,7 @@ impl SessionOrchestrator {
             info!(
                 stage = "cua_turn_done",
                 unix_ms = unix_now_ms(),
-                session_id = %self.session_id,
+                session_id = %self.session_id(),
                 task_id,
                 turn = turn_index,
                 enable_thinking = turn_enable_thinking,
@@ -1035,11 +1166,13 @@ impl SessionOrchestrator {
                 total_ms = round2(telemetry.total_ms),
                 emitted_commands = summary.emitted_commands,
                 model_signaled_finish = summary.model_signaled_finish,
+                truncated,
+                ?finish_reason,
                 cached_tokens = telemetry.cached_tokens,
                 prompt_tokens = telemetry.prompt_tokens,
                 completion_tokens = telemetry.completion_tokens,
                 reasoning_tokens = telemetry.reasoning_tokens,
-                "finished DeepSeek-V4.1 visual turn"
+                "finished visual CUA turn"
             );
 
             self.record_and_emit_turn_telemetry(
@@ -1071,8 +1204,8 @@ impl SessionOrchestrator {
                     });
                 }
                 consecutive_interrupted_turns += 1;
-                let _ = self.handle.mark_nack_fence();
-                let _ = self.handle.abort_in_flight().await;
+                let _ = self.ctx.handle().mark_nack_fence();
+                let _ = self.ctx.handle().abort_in_flight().await;
                 if consecutive_interrupted_turns >= 2 {
                     self.preempt_immediately(
                         PreemptReason::CommandInterrupted,
@@ -1080,21 +1213,18 @@ impl SessionOrchestrator {
                         Some(TrackedTaskLifecycle::PausedExplicit),
                     )
                     .await;
-                    let _ = self
-                        .handle
-                        .update_cursor_label(HUD_STATUS_LABEL_ID, None)
-                        .await;
-                    let _ = self.handle.finish_task(task_id, None).await;
+                    let _ = self.ctx.set_cursor_pill(HUD_STATUS_LABEL_ID, None).await;
+                    let _ = self.ctx.finish_task(task_id, None).await;
                     return Ok(());
                 }
                 warn!(
-                    session_id = %self.session_id,
+                    session_id = %self.session_id(),
                     task_id,
                     turn = turn_index,
                     "command batch interrupted by transient physical input; settling 120 ms and retrying on fresh frame"
                 );
                 let post_nack_ntp_ms = self
-                    .handle
+                    .ctx
                     .latest_frame_unfiltered()
                     .map(|f| f.capture_ntp_ms.max(cua_frame.capture_ntp_ms))
                     .unwrap_or(cua_frame.capture_ntp_ms);
@@ -1157,6 +1287,7 @@ impl SessionOrchestrator {
                         consecutive_empty_turns = 0;
                         consecutive_parse_error_turns = 0;
                         subgoal_turn_count = 0;
+                        loop_guard.reset();
                         continue;
                     }
                     SubGoalTransition::AllDone => {
@@ -1263,6 +1394,7 @@ impl SessionOrchestrator {
                             consecutive_empty_turns = 0;
                             consecutive_parse_error_turns = 0;
                             subgoal_turn_count = 0;
+                            loop_guard.reset();
                             continue;
                         }
                         SubGoalTransition::AllDone => {
@@ -1278,12 +1410,33 @@ impl SessionOrchestrator {
             consecutive_parse_error_turns = 0;
             subgoal_turn_count += 1;
 
-            let mut outcome_desc =
-                format_execution_outcome(&summary.results, summary.had_stale_context);
-            if !turn_peer_errors.is_empty() {
+            let mut outcome_desc = receipt.formatted_outcome;
+            if !og_parse_errors.is_empty() {
                 outcome_desc.push_str(&format!(
-                    " [Client PeerError: {}]",
-                    turn_peer_errors.join(" | ")
+                    " [OgParseError: {}]",
+                    og_parse_errors.join(" | ")
+                ));
+            }
+            if let Some(tail) = discarded_truncated_tail {
+                warn!(
+                    session_id = %self.session_id(),
+                    task_id,
+                    turn = turn_index,
+                    discarded_tail = %tail,
+                    "discarded incomplete trailing og line due to max-token truncation"
+                );
+                outcome_desc.push_str(
+                    " [Output truncated at token limit; incomplete trailing command discarded]",
+                );
+            }
+            if !safety_confirmations.is_empty() {
+                let labels = safety_confirmations
+                    .iter()
+                    .map(|(l, _)| l.as_str())
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                outcome_desc.push_str(&format!(
+                    " [SafetyGate paused destructive shortcut for confirmation: {labels}]"
                 ));
             }
             if let (Some(tracer), Some(req_body)) = (self.tracer.as_ref(), trace_req_body) {
@@ -1306,17 +1459,22 @@ impl SessionOrchestrator {
             }
             let (turn_has_annotations, turn_note_lines) =
                 inspect_og_annotations_and_notes(&raw_content);
+            // Record executed commands + pre-action luma so LoopGuard measures true post-action
+            // visual progress on the next settled frame.
+            if !emitted_og_lines.is_empty() {
+                prev_action_luma = Some(current_luma);
+                prev_action_commands = Some(emitted_og_lines);
+            }
+
             // Causal Post-Execution NTP Fence:
-            // Compute the Mac NTP timestamp when execution ACTUALLY finished on the client
-            // (`server_unix_ms + mac_ntp_offset_ms + render_margin_ms`), so Turn k+1 NEVER
-            // consumes pre-completion H.264 frames still in flight in the WebRTC pipeline.
             let latest_frame_ntp = self
-                .handle
+                .ctx
                 .latest_frame_unfiltered()
                 .map(|f| f.capture_ntp_ms)
                 .unwrap_or(cua_frame.capture_ntp_ms);
             let render_margin_ms = post_action_render_margin_ms(&raw_content);
             let exec_done_unix_ms = unix_now_ms() as i64;
+            let mac_ntp_offset = self.ctx.mac_ntp_offset_ms();
             {
                 let mut st = self.state.lock().await;
                 if st.generation_epoch != epoch {
@@ -1325,16 +1483,16 @@ impl SessionOrchestrator {
                 let post_exec_ntp_ms = compute_post_exec_causal_ntp_ms(
                     cua_frame.capture_ntp_ms,
                     latest_frame_ntp,
-                    st.mac_ntp_offset_ms,
+                    mac_ntp_offset,
                     exec_done_unix_ms,
                     render_margin_ms,
                 );
                 debug!(
-                    session_id = %self.session_id,
+                    session_id = %self.session_id(),
                     task_id,
                     turn = turn_index,
                     latest_frame_ntp,
-                    mac_ntp_offset_ms = ?st.mac_ntp_offset_ms,
+                    mac_ntp_offset_ms = ?mac_ntp_offset,
                     render_margin_ms,
                     post_exec_ntp_ms,
                     advanced_past_latest_ms = post_exec_ntp_ms.saturating_sub(latest_frame_ntp),
@@ -1428,7 +1586,7 @@ impl SessionOrchestrator {
                     info!(
                         stage = "cua_resumed_after_mid_utterance_park",
                         unix_ms = unix_now_ms(),
-                        session_id = %self.session_id,
+                        session_id = %self.session_id(),
                         parked_ms = round2(park_started.elapsed().as_secs_f64() * 1000.0),
                         has_queued_subgoals = has_queued,
                         "resuming CUA loop after ongoing voice utterance advanced or settled"
@@ -1442,7 +1600,7 @@ impl SessionOrchestrator {
                 info!(
                     stage = "cua_parked_for_ongoing_utterance",
                     unix_ms = unix_now_ms(),
-                    session_id = %self.session_id,
+                    session_id = %self.session_id(),
                     "parking intermediate verification while user continues speaking next clause"
                 );
             }
@@ -1508,7 +1666,7 @@ impl SessionOrchestrator {
                         info!(
                             stage = "cua_subgoal_dequeued",
                             unix_ms = unix_now_ms(),
-                            session_id = %self.session_id,
+                            session_id = %self.session_id(),
                             task_id = task.task_id,
                             coalesced_subgoal = %coalesced.goal,
                             "advancing warm CUA loop to coalesced appended sub-goal"
@@ -1587,14 +1745,8 @@ impl SessionOrchestrator {
             extracted_notes,
         )) = completed_info
         {
-            let _ = self
-                .handle
-                .finish_task(task_id, origin_event_id.clone())
-                .await?;
-            let _ = self
-                .handle
-                .update_cursor_label(HUD_STATUS_LABEL_ID, None)
-                .await;
+            let _ = self.ctx.finish_task(task_id, origin_event_id.clone()).await?;
+            let _ = self.ctx.set_cursor_pill(HUD_STATUS_LABEL_ID, None).await;
             self.omni().notify_task_lifecycle_reset();
 
             let note_body = if !extracted_notes.is_empty() {
@@ -1621,7 +1773,7 @@ impl SessionOrchestrator {
             info!(
                 stage = "cua_task_completed",
                 unix_ms = unix_now_ms(),
-                session_id = %self.session_id,
+                session_id = %self.session_id(),
                 task_id,
                 goal = %full_goal,
                 voice_triggered,
@@ -1629,9 +1781,7 @@ impl SessionOrchestrator {
             );
 
             if voice_triggered || self.omni().audio_chunks_sent() > 0 {
-                // Push the latest post-verification screenshot (e.g. Calculator showing `5,754` or
-                // Ticket `#SD-2048` showing `✓ 已提交`) right before requesting Tina's spoken summary!
-                if let Some(latest) = self.handle.latest_frame_unfiltered() {
+                if let Some(latest) = self.ctx.latest_frame_unfiltered() {
                     self.maybe_offer_omni_thumbnail(&latest, true).await;
                 }
                 let announcement = if readout_note.is_some()
@@ -1665,19 +1815,16 @@ impl SessionOrchestrator {
         };
 
         if let Some((task_id, goal, voice_triggered)) = failed_info {
+            let _ = self.ctx.set_cursor_pill(HUD_STATUS_LABEL_ID, None).await;
+            let _ = self.ctx.finish_task(task_id, None).await;
             let _ = self
-                .handle
-                .update_cursor_label(HUD_STATUS_LABEL_ID, None)
-                .await;
-            let _ = self.handle.finish_task(task_id, None).await;
-            let _ = self
-                .handle
+                .ctx
                 .send_error(reason, Some("cua_execution_error"), None)
                 .await;
             self.omni().notify_task_lifecycle_reset();
-            warn!(session_id = %self.session_id, task_id, %reason, "UI task halted");
+            warn!(session_id = %self.session_id(), task_id, %reason, "UI task halted");
             if voice_triggered || self.omni().audio_chunks_sent() > 0 {
-                if let Some(latest) = self.handle.latest_frame_unfiltered() {
+                if let Some(latest) = self.ctx.latest_frame_unfiltered() {
                     self.maybe_offer_omni_thumbnail(&latest, true).await;
                 }
                 self.omni().announce_system_update(format!(
@@ -1701,7 +1848,7 @@ impl SessionOrchestrator {
             id
         };
 
-        if self.frame_telemetry_enabled {
+        if self.ctx.capabilities().frame_telemetry_enabled {
             let mut service = BTreeMap::new();
             if let Some(ttft) = telemetry.ttft_ms {
                 service.insert("ttft_ms".to_owned(), ttft);
@@ -1721,7 +1868,8 @@ impl SessionOrchestrator {
             engine.insert("settle_ms".to_owned(), settle_ms);
 
             let _ = self
-                .handle
+                .ctx
+                .handle()
                 .send_frame_telemetry(
                     frame_id,
                     telemetry.capture_ntp_ms,
@@ -1735,7 +1883,10 @@ impl SessionOrchestrator {
     }
 
     async fn maybe_offer_omni_thumbnail(&self, frame: &DecodedVideoFrame, force_on_speech: bool) {
-        if self.config.voice_protocol == VoiceProtocol::None {
+        if matches!(
+            self.config.voice_protocol,
+            VoiceProtocol::None | VoiceProtocol::Stt
+        ) {
             return;
         }
         let should_encode = {
@@ -1780,18 +1931,13 @@ impl SessionOrchestrator {
         match event {
             OmniControlEvent::SessionReady { session_id } => {
                 debug!(
-                    skydive_session = %self.session_id,
+                    skydive_session = %self.session_id(),
                     omni_session = %session_id,
                     "Qwen-Omni Realtime session established"
                 );
             }
             OmniControlEvent::SpeechStarted { .. } => {
-                // Always flush any playing Tina TTS voiceover immediately on user speech
-                // (both Bridge speaker sidecar and WebRTC Opus playout queue).
-                if let Some(sidecar) = self.tts_sidecar.as_ref() {
-                    sidecar.on_tts_flush();
-                }
-                self.handle.clear_tts_queue();
+                self.ctx.clear_tts();
 
                 let (continuing_multi_clause, preempt_typed_task) = {
                     let mut st = self.state.lock().await;
@@ -1813,7 +1959,7 @@ impl SessionOrchestrator {
                     info!(
                         stage = "mid_utterance_speech_continued",
                         unix_ms = unix_now_ms(),
-                        session_id = %self.session_id,
+                        session_id = %self.session_id(),
                         "continuing active voice CUA execution in parallel with ongoing user speech"
                     );
                 } else if preempt_typed_task {
@@ -1825,7 +1971,7 @@ impl SessionOrchestrator {
                     .await;
                 }
 
-                if let Some(latest) = self.handle.latest_frame_unfiltered() {
+                if let Some(latest) = self.ctx.latest_frame_unfiltered() {
                     self.maybe_offer_omni_thumbnail(&latest, true).await;
                 }
             }
@@ -1837,7 +1983,7 @@ impl SessionOrchestrator {
             }
             OmniControlEvent::UserTranscriptCompleted { transcript, .. } => {
                 debug!(
-                    session_id = %self.session_id,
+                    session_id = %self.session_id(),
                     transcript = %transcript,
                     "Qwen-Omni user speech transcript completed"
                 );
@@ -1848,10 +1994,10 @@ impl SessionOrchestrator {
                     st.omni_tool_in_flight = true;
                 }
                 debug!(
-                    session_id = %self.session_id,
+                    session_id = %self.session_id(),
                     %call_id,
                     %name,
-                    has_fresh_frame = self.handle.latest_frame().is_some(),
+                    has_fresh_frame = self.ctx.latest_frame().is_some(),
                     "pre-warmed frame slot on Qwen-Omni ToolCallStarted"
                 );
             }
@@ -1892,14 +2038,11 @@ impl SessionOrchestrator {
             }
             OmniControlEvent::AssistantTranscriptDone { transcript } => {
                 debug!(
-                    session_id = %self.session_id,
+                    session_id = %self.session_id(),
                     transcript = %transcript,
                     "Qwen-Omni Tina voice transcript done"
                 );
-                let _ = self
-                    .handle
-                    .update_cursor_label(HUD_STATUS_LABEL_ID, None)
-                    .await;
+                let _ = self.ctx.set_cursor_pill(HUD_STATUS_LABEL_ID, None).await;
                 self.maybe_display_spoken_reply_as_screen_note(&transcript)
                     .await;
             }
@@ -1910,7 +2053,7 @@ impl SessionOrchestrator {
                 self.subgoal_notify.notify_waiters();
             }
             OmniControlEvent::Warning { message } => {
-                warn!(session_id = %self.session_id, %message, "Qwen-Omni warning");
+                warn!(session_id = %self.session_id(), %message, "Qwen-Omni warning");
             }
         }
         Ok(())
@@ -1920,7 +2063,7 @@ impl SessionOrchestrator {
         info!(
             stage = "voice_task_control_dispatch",
             unix_ms = unix_now_ms(),
-            session_id = %self.session_id,
+            session_id = %self.session_id(),
             call_id = %call.call_id,
             intent = call.args.intent.as_str(),
             early_from_delta = call.early_from_delta,
@@ -1951,10 +2094,6 @@ impl SessionOrchestrator {
                 let is_continuation =
                     is_explicit_continuation_speech(&call.authoritative_transcript);
 
-                // Seamless multi-clause pipelining ONLY when continuing clauses of the SAME
-                // ongoing utterance (`is_same_utterance`) or explicitly continuing ("然后/接着/继续/一直")
-                // without correction words. Any new standalone voice command or correction ("点歪了/不对/换")
-                // IMMEDIATELY preempts the active DeepSeek CUA turn (`< 50 µs` + `computer.stop`)!
                 let should_append_without_preempt = has_active_voice_task
                     && call.args.intent != UiTaskIntent::Replace
                     && !is_correction
@@ -1994,8 +2133,8 @@ impl SessionOrchestrator {
                 )
                 .await;
                 let _ = self
-                    .handle
-                    .update_cursor_label(HUD_STATUS_LABEL_ID, Some("Paused"))
+                    .ctx
+                    .set_cursor_pill(HUD_STATUS_LABEL_ID, Some("Paused"))
                     .await;
                 let title = self
                     .state
@@ -2031,12 +2170,9 @@ impl SessionOrchestrator {
                     })
                 };
                 self.omni().notify_task_lifecycle_reset();
-                let _ = self
-                    .handle
-                    .update_cursor_label(HUD_STATUS_LABEL_ID, None)
-                    .await;
+                let _ = self.ctx.set_cursor_pill(HUD_STATUS_LABEL_ID, None).await;
                 if let Some((task_id, title)) = task_to_close {
-                    let _ = self.handle.finish_task(task_id, None).await;
+                    let _ = self.ctx.finish_task(task_id, None).await;
                     self.omni()
                         .announce_system_update(format!("Cancelled task: {title}"));
                 } else {
@@ -2072,42 +2208,22 @@ impl SessionOrchestrator {
         Ok(())
     }
 
-    async fn handle_client_event_arc(self: &Arc<Self>, event: ClientEvent) -> Result<()> {
+    async fn handle_agent_event(self: &Arc<Self>, event: AgentInputEvent) -> Result<()> {
         match event {
-            ClientEvent::SessionReady => {
-                let bootstrap_prompt = {
-                    let mut st = self.state.lock().await;
-                    st.session_ready = true;
-                    st.pending_bootstrap_prompt.take()
-                };
-                if let Some((text, submission_id)) = bootstrap_prompt {
-                    self.start_or_replace_cua_task(
-                        None,
-                        text,
-                        None,
-                        Vec::new(),
-                        None,
-                        TaskSource::Typed,
-                        false,
-                        submission_id,
-                        None,
-                    )
-                    .await?;
-                } else if let Some(orphan_id) = self.handle.active_task_id().await {
-                    let has_local_task = self.state.lock().await.current_task.is_some();
-                    if !has_local_task {
-                        let _ = self.handle.finish_task(orphan_id, None).await;
-                    }
-                }
+            AgentInputEvent::SessionReady => {
+                let mut st = self.state.lock().await;
+                st.session_ready = true;
             }
-            ClientEvent::TextPrompt {
+            AgentInputEvent::TextPrompt {
                 event_id,
                 text,
                 submission_id,
-                ..
+                is_bootstrap,
             } => {
-                self.preempt_immediately(PreemptReason::NewTypedPrompt, false, None)
-                    .await;
+                if !is_bootstrap {
+                    self.preempt_immediately(PreemptReason::NewTypedPrompt, false, None)
+                        .await;
+                }
                 self.start_or_replace_cua_task(
                     None,
                     text,
@@ -2117,67 +2233,116 @@ impl SessionOrchestrator {
                     TaskSource::Typed,
                     false,
                     submission_id,
-                    Some(event_id),
+                    event_id,
                 )
                 .await?;
             }
-            ClientEvent::AudioPcm16kMono { samples } => {
-                if self.omni().audio_chunks_sent() == 0 {
-                    if let Some(latest) = self.handle.latest_frame_unfiltered() {
-                        self.maybe_offer_omni_thumbnail(&latest, false).await;
+            AgentInputEvent::AudioPcm16kMono { samples } => {
+                if self.config.voice_protocol == VoiceProtocol::Stt {
+                    if let Some(stt) = self.stt.clone() {
+                        let completed_utterance = {
+                            let mut st = self.state.lock().await;
+                            st.stt_vad.push_pcm(&samples)
+                        };
+                        if let Some(utterance_pcm) = completed_utterance {
+                            let orch = Arc::clone(self);
+                            tokio::spawn(async move {
+                                let _ = orch
+                                    .ctx
+                                    .set_cursor_pill(HUD_STATUS_LABEL_ID, Some("Transcribing..."))
+                                    .await;
+                                match stt.transcribe_pcm16k(&utterance_pcm).await {
+                                    Ok(transcript) => {
+                                        let trimmed = transcript.trim().to_owned();
+                                        if trimmed.is_empty() {
+                                            let _ = orch
+                                                .ctx
+                                                .set_cursor_pill(HUD_STATUS_LABEL_ID, None)
+                                                .await;
+                                            return;
+                                        }
+                                        info!(
+                                            stage = "stt_transcript_dispatched",
+                                            unix_ms = unix_now_ms(),
+                                            session_id = %orch.session_id(),
+                                            stt_provider = stt.name(),
+                                            transcript = %trimmed,
+                                            "dispatching STT voice transcript to CUA task loop"
+                                        );
+                                        orch.preempt_immediately(
+                                            PreemptReason::VoiceControlIntent,
+                                            true,
+                                            None,
+                                        )
+                                        .await;
+                                        if let Err(err) = orch
+                                            .start_or_replace_cua_task(
+                                                None,
+                                                trimmed.clone(),
+                                                None,
+                                                Vec::new(),
+                                                Some(trimmed),
+                                                TaskSource::SpokenSummary,
+                                                true,
+                                                None,
+                                                None,
+                                            )
+                                            .await
+                                        {
+                                            let scrubbed = orch.config.redact(&err.to_string());
+                                            warn!(session_id = %orch.session_id(), error = %scrubbed, "failed starting CUA task from STT transcript");
+                                        }
+                                    }
+                                    Err(err) => {
+                                        let scrubbed = orch.config.redact(&err.to_string());
+                                        warn!(
+                                            session_id = %orch.session_id(),
+                                            stt_provider = stt.name(),
+                                            error = %scrubbed,
+                                            "STT transcription failed"
+                                        );
+                                        let _ = orch
+                                            .ctx
+                                            .set_cursor_pill(HUD_STATUS_LABEL_ID, None)
+                                            .await;
+                                        let _ = orch
+                                            .ctx
+                                            .send_error(&scrubbed, Some("stt_error"), None)
+                                            .await;
+                                    }
+                                }
+                            });
+                        }
                     }
+                } else if self.config.voice_protocol != VoiceProtocol::None {
+                    if self.omni().audio_chunks_sent() == 0 {
+                        if let Some(latest) = self.ctx.latest_frame_unfiltered() {
+                            self.maybe_offer_omni_thumbnail(&latest, false).await;
+                        }
+                    }
+                    self.omni().push_audio_pcm16k_mono(&samples);
                 }
-                self.omni().push_audio_pcm16k_mono(&samples);
             }
-            ClientEvent::VideoFrame(frame) => {
-                if frame.capture_ntp_ms > 0 {
-                    let sample_offset = frame.capture_ntp_ms.saturating_sub(unix_now_ms() as i64);
-                    let mut st = self.state.lock().await;
-                    st.mac_ntp_offset_ms = Some(update_mac_ntp_offset(
-                        st.mac_ntp_offset_ms,
-                        sample_offset,
-                    ));
-                }
+            AgentInputEvent::VideoFrame(frame) => {
                 self.maybe_offer_omni_thumbnail(&frame, false).await;
             }
-            ClientEvent::CommandResults { results, .. } => {
-                if results.iter().any(|r| r.status == "interrupted") {
-                    let _ = self.handle.mark_nack_fence();
-                    let _ = self.handle.abort_in_flight().await;
+            AgentInputEvent::UserPhysicalTakeover => {
+                let was_running = self
+                    .preempt_immediately(
+                        PreemptReason::InputNack,
+                        true,
+                        Some(TrackedTaskLifecycle::PausedExplicit),
+                    )
+                    .await;
+                if was_running {
+                    let _ = self.ctx.set_cursor_pill(HUD_STATUS_LABEL_ID, None).await;
                 }
             }
-            ClientEvent::InputNack { .. } => {
-                // Real macOS `Skydive.app` emits `computer.input.nack` continuously at ~30 Hz on
-                // any physical HID event — including the `Return` key release or Submit click
-                // ~3 ms AFTER `input.text.append`, and minor trackpad movement while waiting for
-                // the first H.264 frame or DeepSeek-V4.1 TTFT.
-                // Only preempt the active CUA turn when an unfinalized 3-phase `op: "begin"`
-                // (`LiveTyping`) command is currently streaming on the wire; otherwise advance the
-                // `+51 ms` `ClientPictureFence` and let the active turn sample/retry on fresh frames!
-                if self.handle.has_in_flight_begins().await {
-                    let was_running = self
-                        .preempt_immediately(
-                            PreemptReason::InputNack,
-                            true,
-                            Some(TrackedTaskLifecycle::PausedExplicit),
-                        )
-                        .await;
-                    if was_running {
-                        let _ = self
-                            .handle
-                            .update_cursor_label(HUD_STATUS_LABEL_ID, None)
-                            .await;
-                    }
-                } else {
-                    let fence_ntp = self.handle.mark_nack_fence();
-                    trace!(
-                        session_id = %self.session_id,
-                        fence_ntp,
-                        "updated +51 ms frame freshness fence on non-begin computer.input.nack without cancelling CUA task"
-                    );
+            AgentInputEvent::AudioClear => {
+                {
+                    let mut st = self.state.lock().await;
+                    st.stt_vad.reset();
                 }
-            }
-            ClientEvent::AudioClear => {
                 self.preempt_immediately(
                     PreemptReason::AudioClear,
                     true,
@@ -2185,60 +2350,7 @@ impl SessionOrchestrator {
                 )
                 .await;
             }
-            ClientEvent::ToolResult { call_id, .. } => {
-                debug!(session_id = %self.session_id, %call_id, "received client tool.result.submit");
-            }
-            ClientEvent::TelemetryReport { records, .. } => {
-                debug!(
-                    session_id = %self.session_id,
-                    count = records.len(),
-                    "received client telemetry.report"
-                );
-            }
-            ClientEvent::MemoryUpdated {
-                outcome,
-                revision,
-                ..
-            } => {
-                if outcome == "committed" {
-                    debug!(
-                        session_id = %self.session_id,
-                        ?revision,
-                        "Skydive client committed memory.update"
-                    );
-                } else {
-                    warn!(
-                        session_id = %self.session_id,
-                        %outcome,
-                        ?revision,
-                        "Skydive client reported non-committed memory.updated"
-                    );
-                }
-            }
-            ClientEvent::PeerError {
-                code,
-                command_id,
-                message,
-                ..
-            } => {
-                warn!(
-                    session_id = %self.session_id,
-                    %code,
-                    ?command_id,
-                    ?message,
-                    "Skydive client reported protocol rejection notice"
-                );
-                let detail = match (&command_id, &message) {
-                    (Some(cid), Some(msg)) => format!("{code} ({cid}): {msg}"),
-                    (None, Some(msg)) => format!("{code}: {msg}"),
-                    (Some(cid), None) => format!("{code} ({cid})"),
-                    (None, None) => code,
-                };
-                let mut st = self.state.lock().await;
-                if st.turn_peer_errors.len() < 8 && !st.turn_peer_errors.contains(&detail) {
-                    st.turn_peer_errors.push(detail);
-                }
-            }
+            AgentInputEvent::SessionClosed { .. } => {}
         }
         Ok(())
     }
@@ -2250,7 +2362,7 @@ impl SessionOrchestrator {
         info!(
             stage = "screen_note_control_dispatch",
             unix_ms = unix_now_ms(),
-            session_id = %self.session_id,
+            session_id = %self.session_id(),
             call_id = %call.call_id,
             action = ?call.args.action,
             title = ?call.args.title,
@@ -2263,7 +2375,7 @@ impl SessionOrchestrator {
                     let mut st = self.state.lock().await;
                     st.has_auto_screen_note = false;
                 }
-                let _ = self.handle.clear_annotations(None).await;
+                let _ = self.ctx.clear_annotations().await;
                 self.omni()
                     .announce_system_update("Cleared all on-screen notes and annotations.");
             }
@@ -2294,18 +2406,10 @@ impl SessionOrchestrator {
                     let wrapped = wrap_screen_note_text(&title, &raw_body, 36);
                     let bg_color = call.args.color.as_deref().unwrap_or("#1D4ED8");
                     let _ = self
-                        .handle
-                        .print_screen_note(
-                            anchor,
-                            &wrapped,
-                            Some(bg_color),
-                            None,
-                            Some(self.default_text1_size),
-                            None,
-                        )
+                        .ctx
+                        .print_screen_note(anchor, &wrapped, Some(bg_color), None, None)
                         .await;
                     let mut st = self.state.lock().await;
-                    // User explicitly requested this note on screen -> keep it visible (`has_auto_screen_note = false`).
                     st.has_auto_screen_note = false;
                 }
 
@@ -2326,8 +2430,6 @@ impl SessionOrchestrator {
 
         let (should_print, clear_prev, note_seq, owner_task_id, title) = {
             let mut st = self.state.lock().await;
-            // Do not overlay an auto-note while CUA clicks are actively executing or if the
-            // completed task already drew custom ink/text1 notes itself.
             if st.active_run.is_some() || st.user_currently_speaking {
                 return;
             }
@@ -2353,21 +2455,14 @@ impl SessionOrchestrator {
             return;
         }
         if clear_prev {
-            let _ = self.handle.clear_annotations(None).await;
+            let _ = self.ctx.clear_annotations().await;
         }
 
         let anchor = self.default_note_anchor(None, None);
         let wrapped = wrap_screen_note_text("", trimmed, 36);
         if let Err(err) = self
-            .handle
-            .print_screen_note(
-                anchor,
-                &wrapped,
-                Some("#1E3A8A"),
-                None,
-                Some(self.default_text1_size),
-                None,
-            )
+            .ctx
+            .print_screen_note(anchor, &wrapped, Some("#1E3A8A"), None, None)
             .await
         {
             debug!(%err, "failed printing automatic floating screen note");
@@ -2383,7 +2478,7 @@ impl SessionOrchestrator {
 
     fn default_note_anchor(&self, explicit_x: Option<i32>, explicit_y: Option<i32>) -> Point {
         let (frame_w, frame_h) = self
-            .handle
+            .ctx
             .latest_frame_unfiltered()
             .map(|f| (f.width as i32, f.height as i32))
             .unwrap_or((1024, 576));
@@ -2403,25 +2498,9 @@ impl SessionOrchestrator {
         body: &str,
         _origin_event_id: Option<String>,
     ) {
-        // Persist notes strictly to local disk (`~/Documents/Skydive/*.md`) without emitting
-        // unencrypted `memory.update.upsert_files` into `Skydive.app`'s `primary.sqlite3`,
-        // ensuring official OpenAI connections never reject `state_snapshot.files` AEAD blobs.
-        let markdown = format!("# {title}\n\n{}\n", body.trim());
-        if let Some(ref dir) = self.notes_save_dir {
+        let _ = self.ctx.save_local_markdown_note(file_id, title, body);
+        if let Some(ref dir) = self.ctx.capabilities().local_notes_dir {
             if std::fs::create_dir_all(dir).is_ok() {
-                let safe_name: String = file_id
-                    .chars()
-                    .map(|c| {
-                        if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
-                            c
-                        } else {
-                            '_'
-                        }
-                    })
-                    .collect();
-                let item_path = dir.join(format!("{safe_name}.md"));
-                let _ = std::fs::write(&item_path, &markdown);
-
                 let index_path = dir.join("Skydive_Notes.md");
                 let entry = format!(
                     "## [{unix_ms}] {title}\n\n{}\n\n---\n\n",
@@ -2496,27 +2575,6 @@ fn enrich_subgoal_metadata(
             }
             break;
         }
-    }
-}
-
-struct ArcSessionHandler(Arc<SessionOrchestrator>);
-
-#[async_trait]
-impl SkyBridgeSessionHandler for ArcSessionHandler {
-    async fn on_event(&self, event: ClientEvent) -> Result<()> {
-        self.0.handle_client_event_arc(event).await
-    }
-
-    async fn on_closed(&self, reason: String) -> Result<()> {
-        self.0
-            .preempt_immediately(PreemptReason::SessionClosed, false, None)
-            .await;
-        self.0.omni().shutdown();
-        if let Some(tracer) = self.0.tracer.as_ref() {
-            tracer.flush_and_close().await;
-        }
-        info!(session_id = %self.0.session_id, %reason, "Skydive agent session closed");
-        Ok(())
     }
 }
 
@@ -2722,9 +2780,45 @@ fn is_live_typing_candidate(line: &str) -> bool {
     !rest.is_empty() && !rest.starts_with('"')
 }
 
-/// Agent-server-side streaming `og` sanitizer + coordinate rescaler + per-line parse fault-tolerance filter:
-/// - Streams unquoted `text ...` payloads incrementally with zero added buffering for 3-phase `LiveTyping`.
+/// Returns `true` if a partial `text <payload>` prefix could evolve into a destructive shell
+/// command covered by `LocalSafetyGate`, so we hold the line until `\n` before emitting a byte.
+fn could_be_dangerous_shell_prefix(line: &str) -> bool {
+    let trimmed_start = line.trim_start_matches([' ', '\t']);
+    let rest = trimmed_start
+        .strip_prefix("text ")
+        .or_else(|| trimmed_start.strip_prefix("computer.text "))
+        .or_else(|| trimmed_start.strip_prefix("type "))
+        .unwrap_or("")
+        .trim_start();
+    if rest.is_empty() {
+        return true;
+    }
+    let lower = rest.to_ascii_lowercase();
+    if lower.contains(';') || lower.contains('|') || lower.contains('&') {
+        return true;
+    }
+    const DANGEROUS_PREFIXES: &[&str] = &["rm", "sudo", "mkfs", "dd", "curl", "wget", "chmod"];
+    if let Some((first_tok, _)) = lower.split_once(char::is_whitespace) {
+        DANGEROUS_PREFIXES
+            .iter()
+            .any(|p| first_tok == *p || first_tok.starts_with(&format!("{p}.")))
+    } else {
+        DANGEROUS_PREFIXES
+            .iter()
+            .any(|p| p.starts_with(&lower) || lower.starts_with(p))
+    }
+}
+
+/// Agent-server-side streaming `og` sanitizer + coordinate rescaler + `SafetyGate` guardrail +
+/// truncation guard + per-line parse fault-tolerance filter:
+/// - Streams safe unquoted `text ...` payloads incrementally with zero added buffering for 3-phase `LiveTyping`.
+/// - Inspects every command via [`SafetyGate::evaluate_og_line`] BEFORE dispatch:
+///   - `SafetyDecision::Deny` halts emission immediately without executing the dangerous command.
+///   - `SafetyDecision::Confirm` emits Skydive's native `confirm 4000 <cx>,<cy> <label>` instead
+///     of blindly executing the high-risk shortcut.
 /// - Rescales `0..1000` normalized coordinates to `frame_width x frame_height` when `Norm1000` is active.
+/// - On truncated streams (`truncated == true`), discards any incomplete trailing partial line so
+///   half-written coordinates are NEVER executed.
 /// - Validates each completed non-typing `og` line on `\n` via `sky_bridge_protocol::compile_og_line`.
 /// - Auto-emits `release\n` on turn end if a model left a modifier (`hold ...`) open.
 struct ResilientOgDeltaFilter {
@@ -2732,27 +2826,45 @@ struct ResilientOgDeltaFilter {
     coord_space: ResolvedCoordSpace,
     frame_width: u32,
     frame_height: u32,
+    safety_gate: Arc<dyn SafetyGate>,
     current_line: String,
     live_typing_active: bool,
     held_modifier_open: bool,
     parse_errors: Vec<String>,
+    safety_denied: Option<String>,
+    safety_confirmations: Vec<(String, String)>,
+    truncated_discarded_tail: Option<String>,
+    emitted_lines: Vec<String>,
 }
 
 impl ResilientOgDeltaFilter {
-    fn new(coord_space: ResolvedCoordSpace, frame_width: u32, frame_height: u32) -> Self {
+    fn new(
+        coord_space: ResolvedCoordSpace,
+        frame_width: u32,
+        frame_height: u32,
+        safety_gate: Arc<dyn SafetyGate>,
+    ) -> Self {
         Self {
             sanitizer: AgentOgDeltaSanitizer::new(),
             coord_space,
             frame_width,
             frame_height,
+            safety_gate,
             current_line: String::new(),
             live_typing_active: false,
             held_modifier_open: false,
             parse_errors: Vec::new(),
+            safety_denied: None,
+            safety_confirmations: Vec::new(),
+            truncated_discarded_tail: None,
+            emitted_lines: Vec::new(),
         }
     }
 
     fn push(&mut self, delta: &str) -> String {
+        if self.safety_denied.is_some() {
+            return String::new();
+        }
         let cleaned = self.sanitizer.push(delta);
         if cleaned.is_empty() {
             return String::new();
@@ -2762,14 +2874,39 @@ impl ResilientOgDeltaFilter {
         out
     }
 
-    fn finish(&mut self) -> String {
-        let tail = self.sanitizer.finish();
-        let mut out = String::with_capacity(tail.len() + 10);
-        if !tail.is_empty() {
-            self.push_cleaned(&tail, &mut out);
+    /// Flush remaining buffered text at end of stream.
+    /// When `truncated == true` (e.g. `finish_reason == "length"` / `MAX_TOKENS` / `max_tokens`),
+    /// discards any incomplete trailing partial line so half-written coordinates are NEVER executed!
+    fn finish(&mut self, truncated: bool) -> String {
+        if self.safety_denied.is_some() {
+            let mut out = String::new();
+            if self.held_modifier_open {
+                self.held_modifier_open = false;
+                out.push_str("release\n");
+            }
+            return out;
         }
-        if self.live_typing_active || !self.current_line.is_empty() {
-            self.push_cleaned("\n", &mut out);
+
+        let mut out = String::with_capacity(32);
+        if truncated {
+            let sanitizer_tail = self.sanitizer.finish();
+            let mut discarded = std::mem::take(&mut self.current_line);
+            discarded.push_str(&sanitizer_tail);
+            let trimmed_discarded = discarded.trim();
+            if !trimmed_discarded.is_empty() {
+                self.truncated_discarded_tail = Some(trimmed_discarded.to_owned());
+            }
+            self.live_typing_active = false;
+        } else {
+            let tail = self.sanitizer.finish();
+            if !tail.is_empty() {
+                self.push_cleaned(&tail, &mut out);
+            }
+            if self.safety_denied.is_none()
+                && (self.live_typing_active || !self.current_line.is_empty())
+            {
+                self.push_cleaned("\n", &mut out);
+            }
         }
         if self.held_modifier_open {
             self.held_modifier_open = false;
@@ -2778,20 +2915,57 @@ impl ResilientOgDeltaFilter {
         out
     }
 
+    fn safety_denied(&self) -> Option<&str> {
+        self.safety_denied.as_deref()
+    }
+
+    fn take_safety_denied(&mut self) -> Option<String> {
+        self.safety_denied.take()
+    }
+
+    fn take_safety_confirmations(&mut self) -> Vec<(String, String)> {
+        std::mem::take(&mut self.safety_confirmations)
+    }
+
+    fn take_truncated_discarded_tail(&mut self) -> Option<String> {
+        self.truncated_discarded_tail.take()
+    }
+
+    fn take_emitted_lines(&mut self) -> Vec<String> {
+        std::mem::take(&mut self.emitted_lines)
+    }
+
     fn take_parse_errors(&mut self) -> Vec<String> {
         std::mem::take(&mut self.parse_errors)
     }
 
     fn push_cleaned(&mut self, cleaned: &str, out: &mut String) {
         let mut remaining = cleaned;
-        while !remaining.is_empty() {
+        while !remaining.is_empty() && self.safety_denied.is_none() {
             if let Some(nl_pos) = remaining.find('\n') {
                 let seg = &remaining[..nl_pos];
                 remaining = &remaining[nl_pos + 1..];
                 if self.live_typing_active {
+                    self.current_line.push_str(seg);
+                    if let SafetyDecision::Deny { reason } =
+                        self.safety_gate.evaluate_og_line(&self.current_line)
+                    {
+                        warn!(
+                            raw_line = %self.current_line.trim(),
+                            %reason,
+                            "SafetyGate denied live-typing command mid-stream"
+                        );
+                        self.safety_denied = Some(reason);
+                        self.current_line.clear();
+                        self.live_typing_active = false;
+                        return;
+                    }
                     out.push_str(seg);
                     out.push('\n');
-                    self.current_line.clear();
+                    let completed = std::mem::take(&mut self.current_line);
+                    if !completed.trim().is_empty() {
+                        self.emitted_lines.push(completed.trim().to_owned());
+                    }
                     self.live_typing_active = false;
                 } else {
                     self.current_line.push_str(seg);
@@ -2806,10 +2980,47 @@ impl ResilientOgDeltaFilter {
                             self.frame_height,
                         );
                     }
+                    match self.safety_gate.evaluate_og_line(&raw_line) {
+                        SafetyDecision::Allow => {}
+                        SafetyDecision::Deny { reason } => {
+                            warn!(
+                                raw_line = %raw_line.trim(),
+                                %reason,
+                                "SafetyGate denied dangerous og line"
+                            );
+                            self.safety_denied = Some(reason);
+                            return;
+                        }
+                        SafetyDecision::Confirm { label, reason } => {
+                            let cx = if self.frame_width > 0 {
+                                self.frame_width / 2
+                            } else {
+                                500
+                            };
+                            let cy = if self.frame_height > 0 {
+                                self.frame_height / 2
+                            } else {
+                                500
+                            };
+                            let confirm_line = format!("confirm 4000 {cx},{cy} {label}");
+                            warn!(
+                                raw_line = %raw_line.trim(),
+                                %label,
+                                %reason,
+                                %confirm_line,
+                                "SafetyGate intercepted high-risk shortcut; emitting native confirm ring instead"
+                            );
+                            self.safety_confirmations.push((label, reason));
+                            self.emitted_lines.push(confirm_line.clone());
+                            out.push_str(&confirm_line);
+                            out.push('\n');
+                            continue;
+                        }
+                    }
                     match sky_bridge_protocol::compile_og_line(&raw_line) {
                         Ok(_) => {
-                            let first_kw = raw_line
-                                .trim()
+                            let trimmed = raw_line.trim();
+                            let first_kw = trimmed
                                 .split_whitespace()
                                 .next()
                                 .unwrap_or("")
@@ -2818,6 +3029,9 @@ impl ResilientOgDeltaFilter {
                                 self.held_modifier_open = true;
                             } else if first_kw == "release" {
                                 self.held_modifier_open = false;
+                            }
+                            if !trimmed.is_empty() {
+                                self.emitted_lines.push(trimmed.to_owned());
                             }
                             out.push_str(&raw_line);
                             out.push('\n');
@@ -2841,13 +3055,40 @@ impl ResilientOgDeltaFilter {
                 let seg = remaining;
                 remaining = "";
                 if self.live_typing_active {
+                    self.current_line.push_str(seg);
+                    if let SafetyDecision::Deny { reason } =
+                        self.safety_gate.evaluate_og_line(&self.current_line)
+                    {
+                        warn!(
+                            raw_line = %self.current_line.trim(),
+                            %reason,
+                            "SafetyGate denied live-typing command mid-stream"
+                        );
+                        self.safety_denied = Some(reason);
+                        self.current_line.clear();
+                        self.live_typing_active = false;
+                        return;
+                    }
                     out.push_str(seg);
                 } else {
                     self.current_line.push_str(seg);
                     if is_live_typing_candidate(&self.current_line) {
-                        self.live_typing_active = true;
-                        let head = std::mem::take(&mut self.current_line);
-                        out.push_str(&head);
+                        if let SafetyDecision::Deny { reason } =
+                            self.safety_gate.evaluate_og_line(&self.current_line)
+                        {
+                            warn!(
+                                raw_line = %self.current_line.trim(),
+                                %reason,
+                                "SafetyGate denied dangerous text payload before LiveTyping start"
+                            );
+                            self.safety_denied = Some(reason);
+                            self.current_line.clear();
+                            return;
+                        }
+                        if !could_be_dangerous_shell_prefix(&self.current_line) {
+                            self.live_typing_active = true;
+                            out.push_str(&self.current_line);
+                        }
                     }
                 }
             }
@@ -2856,32 +3097,52 @@ impl ResilientOgDeltaFilter {
 }
 
 struct LiveOgStreamerSink<'a> {
-    streamer: &'a mut OgTurnStreamer,
+    active_turn: &'a mut ActiveTurnExecution,
     pre_ttft_guard: Option<(Arc<AtomicBool>, CancellationToken)>,
+    turn_cancel: CancellationToken,
     filter: ResilientOgDeltaFilter,
 }
 
 impl<'a> LiveOgStreamerSink<'a> {
     fn new(
-        streamer: &'a mut OgTurnStreamer,
+        active_turn: &'a mut ActiveTurnExecution,
         pre_ttft_guard: Option<(Arc<AtomicBool>, CancellationToken)>,
+        turn_cancel: CancellationToken,
         coord_space: ResolvedCoordSpace,
         frame_width: u32,
         frame_height: u32,
+        safety_gate: Arc<dyn SafetyGate>,
     ) -> Self {
         Self {
-            streamer,
+            active_turn,
             pre_ttft_guard,
-            filter: ResilientOgDeltaFilter::new(coord_space, frame_width, frame_height),
+            turn_cancel,
+            filter: ResilientOgDeltaFilter::new(coord_space, frame_width, frame_height, safety_gate),
         }
     }
 
-    async fn flush(&mut self) -> Result<()> {
-        let tail = self.filter.finish();
+    async fn flush(&mut self, truncated: bool) -> Result<()> {
+        let tail = self.filter.finish(truncated);
         if !tail.is_empty() {
-            let _ = self.streamer.push_delta(&tail).await?;
+            self.active_turn.push_delta(&tail).await?;
         }
         Ok(())
+    }
+
+    fn take_safety_denied(&mut self) -> Option<String> {
+        self.filter.take_safety_denied()
+    }
+
+    fn take_safety_confirmations(&mut self) -> Vec<(String, String)> {
+        self.filter.take_safety_confirmations()
+    }
+
+    fn take_truncated_discarded_tail(&mut self) -> Option<String> {
+        self.filter.take_truncated_discarded_tail()
+    }
+
+    fn take_emitted_lines(&mut self) -> Vec<String> {
+        self.filter.take_emitted_lines()
     }
 
     fn take_parse_errors(&mut self) -> Vec<String> {
@@ -2892,7 +3153,7 @@ impl<'a> LiveOgStreamerSink<'a> {
 #[async_trait]
 impl CuaDeltaSink for LiveOgStreamerSink<'_> {
     async fn on_delta(&mut self, delta: &str) -> Result<()> {
-        if delta.is_empty() {
+        if delta.is_empty() || self.filter.safety_denied().is_some() {
             return Ok(());
         }
         if let Some((armed, verify_cancel)) = &self.pre_ttft_guard {
@@ -2901,8 +3162,12 @@ impl CuaDeltaSink for LiveOgStreamerSink<'_> {
             }
         }
         let forwarded = self.filter.push(delta);
+        if self.filter.safety_denied().is_some() {
+            self.turn_cancel.cancel();
+            return Ok(());
+        }
         if !forwarded.is_empty() {
-            let _ = self.streamer.push_delta(&forwarded).await?;
+            self.active_turn.push_delta(&forwarded).await?;
         }
         Ok(())
     }
@@ -3043,6 +3308,7 @@ fn inspect_og_annotations_and_notes(raw_content: &str) -> (bool, Vec<String>) {
 }
 
 /// Track the tightest upper-bound estimate of `(mac_capture_ntp_ms - server_unix_ms)`.
+#[cfg(test)]
 fn update_mac_ntp_offset(prev: Option<i64>, sample_offset: i64) -> i64 {
     match prev {
         None => sample_offset,
@@ -3153,7 +3419,7 @@ mod tests {
     #[test]
     fn parses_real_skydive_offer_notes_context_and_extracts_og_notes() {
         let ctx = "Screen 1024×576, inspect 1504×846.\nDefault text1 SIZE=10.7\nDefault save folder: \"~/Documents/Skydive\"";
-        let (save_dir, text1_size) = parse_offer_notes_config(Some(ctx));
+        let (save_dir, text1_size) = sky_bridge_server_kit::parse_offer_notes_config(Some(ctx));
         assert!((text1_size - 11.0).abs() < 1e-6);
         assert!(
             save_dir
@@ -3207,7 +3473,9 @@ mod tests {
 
     #[test]
     fn resilient_og_delta_filter_streams_live_typing_rescales_norm1000_and_releases_modifiers() {
-        let mut f = ResilientOgDeltaFilter::new(ResolvedCoordSpace::Pixels, 1000, 600);
+        let gate: Arc<dyn SafetyGate> = Arc::new(LocalSafetyGate::new());
+        let mut f =
+            ResilientOgDeltaFilter::new(ResolvedCoordSpace::Pixels, 1000, 600, gate.clone());
 
         assert_eq!(f.push("text"), "");
         assert_eq!(f.push(" "), "");
@@ -3221,7 +3489,7 @@ mod tests {
         );
         assert_eq!(f.push("I finished typing the route."), "");
         // Unreleased `hold command` is automatically closed with `release\n` on finish()!
-        assert_eq!(f.finish(), "release\n");
+        assert_eq!(f.finish(false), "release\n");
 
         let errs = f.take_parse_errors();
         assert_eq!(errs.len(), 2);
@@ -3229,9 +3497,66 @@ mod tests {
         assert!(errs[1].contains("I finished typing the route."));
 
         // Norm1000 coordinate rescaling inside filter
-        let mut nf = ResilientOgDeltaFilter::new(ResolvedCoordSpace::Norm1000, 1200, 800);
+        let mut nf = ResilientOgDeltaFilter::new(ResolvedCoordSpace::Norm1000, 1200, 800, gate);
         assert_eq!(nf.push("move500,250\nclick left\n"), "move600,200\nclick left\n");
-        assert_eq!(nf.finish(), "");
+        assert_eq!(nf.finish(false), "");
         assert!(nf.take_parse_errors().is_empty());
+    }
+
+    #[test]
+    fn safety_gate_denies_destructive_shell_and_confirms_high_risk_shortcuts() {
+        let gate: Arc<dyn SafetyGate> = Arc::new(LocalSafetyGate::new());
+
+        // 1. Destructive `rm -rf /` streamed token-by-token must emit ZERO bytes and set safety_denied!
+        let mut f_deny =
+            ResilientOgDeltaFilter::new(ResolvedCoordSpace::Pixels, 1000, 600, gate.clone());
+        assert_eq!(f_deny.push("text rm"), "");
+        assert_eq!(f_deny.push(" -rf"), "");
+        assert_eq!(f_deny.push(" /\n"), "");
+        assert!(f_deny.safety_denied().is_some());
+        assert!(f_deny.finish(false).is_empty());
+
+        // 2. High-risk shortcut `key cmd+q` must NOT execute blindly; emits native `confirm 4000 ...`!
+        let mut f_confirm =
+            ResilientOgDeltaFilter::new(ResolvedCoordSpace::Pixels, 1000, 600, gate);
+        let emitted = f_confirm.push("key cmd+q\n");
+        assert!(
+            emitted.starts_with("confirm 4000 500,300 "),
+            "expected native confirm ring command, got: {emitted:?}"
+        );
+        assert!(!emitted.contains("key cmd+q"));
+        assert_eq!(f_confirm.take_safety_confirmations().len(), 1);
+    }
+
+    #[test]
+    fn truncation_guard_discards_incomplete_trailing_line_while_keeping_completed_lines() {
+        let gate: Arc<dyn SafetyGate> = Arc::new(LocalSafetyGate::new());
+        let mut f = ResilientOgDeltaFilter::new(ResolvedCoordSpace::Pixels, 1200, 800, gate);
+
+        assert_eq!(f.push("move400,250\nclick left\nmove61"), "move400,250\nclick left\n");
+        // Stream truncated at max_tokens: incomplete `move61` MUST be discarded, NOT emitted!
+        let tail = f.finish(true);
+        assert_eq!(tail, "");
+        assert_eq!(f.take_truncated_discarded_tail().as_deref(), Some("move61"));
+        assert!(f.take_parse_errors().is_empty());
+    }
+
+    #[test]
+    fn loop_guard_warns_then_aborts_stuck_repeated_turns() {
+        let mut guard = LoopGuard::default();
+        let cmds = vec!["move500,300".to_owned(), "click left".to_owned()];
+
+        assert_eq!(guard.record_turn(&cmds, Some(0.4)), LoopStatus::Continue);
+        // Real screen motion (> 2.5) resets repeat counter.
+        assert_eq!(guard.record_turn(&cmds, Some(18.0)), LoopStatus::Continue);
+        // Identical turn with low delta -> WarnRepeat, then AbortStuck.
+        assert_eq!(
+            guard.record_turn(&cmds, Some(0.2)),
+            LoopStatus::WarnRepeat { count: 1 }
+        );
+        assert_eq!(
+            guard.record_turn(&cmds, Some(0.1)),
+            LoopStatus::AbortStuck { count: 2 }
+        );
     }
 }

@@ -48,10 +48,19 @@ impl SessionModelTracer {
         offer: &BootstrapSessionOffer,
     ) -> Option<Self> {
         let trace_root = config.trace_dir.as_ref()?;
-        match Self::spawn(
+        let mut secrets = Vec::new();
+        if !config.dashscope_api_key.is_empty() {
+            secrets.push(config.dashscope_api_key.expose().to_owned());
+        }
+        if !config.voice_api_key.is_empty()
+            && config.voice_api_key.expose() != config.dashscope_api_key.expose()
+        {
+            secrets.push(config.voice_api_key.expose().to_owned());
+        }
+        match Self::spawn_with_secrets(
             trace_root,
             config.trace_max_sessions,
-            config.dashscope_api_key.expose().to_owned(),
+            secrets,
             session_id,
             &config.omni_model,
             &config.omni_voice,
@@ -87,11 +96,34 @@ impl SessionModelTracer {
         } else {
             vec![api_key_for_redaction]
         };
+        Self::spawn_with_secrets(
+            trace_root,
+            max_sessions,
+            secrets,
+            session_id,
+            omni_model,
+            omni_voice,
+            cua_model,
+            offer,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn spawn_with_secrets(
+        trace_root: &Path,
+        max_sessions: usize,
+        secrets_to_redact: Vec<String>,
+        session_id: &str,
+        omni_model: &str,
+        omni_voice: &str,
+        cua_model: &str,
+        offer: &BootstrapSessionOffer,
+    ) -> std::io::Result<Self> {
         let inner = SessionTracer::spawn(
             SessionTracerConfig {
                 trace_root: trace_root.to_path_buf(),
                 max_sessions,
-                secrets_to_redact: secrets,
+                secrets_to_redact,
                 session_id: session_id.to_owned(),
                 source: "agent_server".to_owned(),
                 agent_name: "omni-deepseek-cascade".to_owned(),

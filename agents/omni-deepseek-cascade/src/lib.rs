@@ -2,10 +2,14 @@ pub mod anthropic_client;
 pub mod config;
 pub mod cua_client;
 pub mod deepseek_client;
+pub mod fake_client;
+pub mod gemini_client;
 pub mod model_trace;
 pub mod omni_client;
+pub mod openai_responses_client;
 pub mod orchestrator;
 pub mod providers;
+pub mod stt_client;
 pub mod voice_realtime;
 
 use crate::config::AgentServerConfig;
@@ -79,7 +83,7 @@ mod tests {
         DEFAULT_OMNI_IMAGE_INTERVAL_MS, DEFAULT_SLIDING_WINDOW_IMAGES, DEFAULT_TRACE_MAX_SESSIONS,
         OMNI_MODEL, OMNI_VOICE,
     };
-    use crate::providers::{CoordinateSpace, ProviderId, VoiceProtocol};
+    use crate::providers::{CoordinateSpace, ProviderId, VoiceProtocol, VoiceProviderId};
     use axum::body::Body;
     use axum::http::Response;
     use axum::routing::post;
@@ -132,12 +136,17 @@ mod tests {
             port: 0,
             tls_cert: None,
             tls_key: None,
-            provider: ProviderId::Dashscope,
+            provider: ProviderId::DashScope,
+            voice_provider: VoiceProviderId::DashScope,
             voice_protocol: VoiceProtocol::DashScopeRealtime,
             coordinate_space: CoordinateSpace::Auto,
             dashscope_api_key: SecretApiKey::new("unit_test_placeholder_key"),
+            voice_api_key: SecretApiKey::new("unit_test_placeholder_key"),
             dashscope_http_url: format!("http://{llm_addr}/compatible-mode/v1/chat/completions"),
             dashscope_realtime_ws_url: "ws://127.0.0.1:9/unused".to_owned(),
+            stt_url: None,
+            stt_model: String::new(),
+            stt_backend: None,
             omni_model: OMNI_MODEL.to_owned(),
             omni_voice: OMNI_VOICE.to_owned(),
             cua_model: CUA_MODEL.to_owned(),
@@ -305,12 +314,17 @@ mod tests {
             port: 0,
             tls_cert: None,
             tls_key: None,
-            provider: ProviderId::Dashscope,
+            provider: ProviderId::DashScope,
+            voice_provider: VoiceProviderId::DashScope,
             voice_protocol: VoiceProtocol::DashScopeRealtime,
             coordinate_space: CoordinateSpace::Auto,
             dashscope_api_key: SecretApiKey::new("unit_test_placeholder_key"),
+            voice_api_key: SecretApiKey::new("unit_test_placeholder_key"),
             dashscope_http_url: format!("http://{llm_addr}/compatible-mode/v1/chat/completions"),
             dashscope_realtime_ws_url: "ws://127.0.0.1:9/unused".to_owned(),
+            stt_url: None,
+            stt_model: String::new(),
+            stt_backend: None,
             omni_model: OMNI_MODEL.to_owned(),
             omni_voice: OMNI_VOICE.to_owned(),
             cua_model: CUA_MODEL.to_owned(),
@@ -461,12 +475,17 @@ mod tests {
             port: 0,
             tls_cert: None,
             tls_key: None,
-            provider: ProviderId::Dashscope,
+            provider: ProviderId::DashScope,
+            voice_provider: VoiceProviderId::DashScope,
             voice_protocol: VoiceProtocol::DashScopeRealtime,
             coordinate_space: CoordinateSpace::Auto,
             dashscope_api_key: SecretApiKey::new("unit_test_placeholder_key"),
+            voice_api_key: SecretApiKey::new("unit_test_placeholder_key"),
             dashscope_http_url: format!("http://{llm_addr}/compatible-mode/v1/chat/completions"),
             dashscope_realtime_ws_url: "ws://127.0.0.1:9/unused".to_owned(),
+            stt_url: None,
+            stt_model: String::new(),
+            stt_backend: None,
             omni_model: OMNI_MODEL.to_owned(),
             omni_voice: OMNI_VOICE.to_owned(),
             cua_model: CUA_MODEL.to_owned(),
@@ -582,12 +601,17 @@ mod tests {
             port: 0,
             tls_cert: None,
             tls_key: None,
-            provider: ProviderId::Dashscope,
+            provider: ProviderId::DashScope,
+            voice_provider: VoiceProviderId::DashScope,
             voice_protocol: VoiceProtocol::DashScopeRealtime,
             coordinate_space: CoordinateSpace::Auto,
             dashscope_api_key: SecretApiKey::new("unit_test_placeholder_key"),
+            voice_api_key: SecretApiKey::new("unit_test_placeholder_key"),
             dashscope_http_url: format!("http://{llm_addr}/compatible-mode/v1/chat/completions"),
             dashscope_realtime_ws_url: "ws://127.0.0.1:9/unused".to_owned(),
+            stt_url: None,
+            stt_model: String::new(),
+            stt_backend: None,
             omni_model: OMNI_MODEL.to_owned(),
             omni_voice: OMNI_VOICE.to_owned(),
             cua_model: CUA_MODEL.to_owned(),
@@ -719,12 +743,17 @@ mod tests {
             port: 0,
             tls_cert: None,
             tls_key: None,
-            provider: ProviderId::Dashscope,
+            provider: ProviderId::DashScope,
+            voice_provider: VoiceProviderId::DashScope,
             voice_protocol: VoiceProtocol::DashScopeRealtime,
             coordinate_space: CoordinateSpace::Auto,
             dashscope_api_key: SecretApiKey::new("unit_test_placeholder_key"),
+            voice_api_key: SecretApiKey::new("unit_test_placeholder_key"),
             dashscope_http_url: format!("http://{llm_addr}/compatible-mode/v1/chat/completions"),
             dashscope_realtime_ws_url: "ws://127.0.0.1:9/unused".to_owned(),
+            stt_url: None,
+            stt_model: String::new(),
+            stt_backend: None,
             omni_model: OMNI_MODEL.to_owned(),
             omni_voice: OMNI_VOICE.to_owned(),
             cua_model: CUA_MODEL.to_owned(),
@@ -879,12 +908,17 @@ mod tests {
             port: 0,
             tls_cert: None,
             tls_key: None,
-            provider: ProviderId::Dashscope,
+            provider: ProviderId::DashScope,
+            voice_provider: VoiceProviderId::DashScope,
             voice_protocol: VoiceProtocol::DashScopeRealtime,
             coordinate_space: CoordinateSpace::Auto,
             dashscope_api_key: SecretApiKey::new("sk-unit-test-secret-credential"),
+            voice_api_key: SecretApiKey::new("sk-unit-test-secret-credential"),
             dashscope_http_url: format!("http://{llm_addr}/compatible-mode/v1/chat/completions"),
             dashscope_realtime_ws_url: "ws://127.0.0.1:9/unused".to_owned(),
+            stt_url: None,
+            stt_model: String::new(),
+            stt_backend: None,
             omni_model: OMNI_MODEL.to_owned(),
             omni_voice: OMNI_VOICE.to_owned(),
             cua_model: CUA_MODEL.to_owned(),
@@ -1051,14 +1085,19 @@ mod tests {
             tls_cert: None,
             tls_key: None,
             provider: ProviderId::Anthropic,
+            voice_provider: VoiceProviderId::None,
             voice_protocol: VoiceProtocol::None,
             coordinate_space: CoordinateSpace::Auto,
             dashscope_api_key: SecretApiKey::new("sk-ant-test-key"),
+            voice_api_key: SecretApiKey::default(),
             dashscope_http_url: format!("http://{ant_addr}/v1/messages"),
             dashscope_realtime_ws_url: String::new(),
+            stt_url: None,
+            stt_model: String::new(),
+            stt_backend: None,
             omni_model: String::new(),
             omni_voice: String::new(),
-            cua_model: "claude-sonnet-4-20250514".to_owned(),
+            cua_model: "claude-haiku-5-5".to_owned(),
             frame_settle_threshold: DEFAULT_FRAME_SETTLE_THRESHOLD,
             max_settle_ms: DEFAULT_MAX_SETTLE_MS,
             fresh_frame_timeout_ms: DEFAULT_FRESH_FRAME_TIMEOUT_MS,
@@ -1154,14 +1193,19 @@ mod tests {
             tls_cert: None,
             tls_key: None,
             provider: ProviderId::Local,
+            voice_provider: VoiceProviderId::None,
             voice_protocol: VoiceProtocol::None,
             coordinate_space: CoordinateSpace::Auto,
             dashscope_api_key: SecretApiKey::new(""),
+            voice_api_key: SecretApiKey::default(),
             dashscope_http_url: format!("http://{local_addr}/v1/chat/completions"),
             dashscope_realtime_ws_url: String::new(),
+            stt_url: None,
+            stt_model: String::new(),
+            stt_backend: None,
             omni_model: String::new(),
             omni_voice: String::new(),
-            cua_model: "qwen3-vl:4b-instruct".to_owned(),
+            cua_model: "qwen3.5:9b".to_owned(),
             frame_settle_threshold: DEFAULT_FRAME_SETTLE_THRESHOLD,
             max_settle_ms: DEFAULT_MAX_SETTLE_MS,
             fresh_frame_timeout_ms: DEFAULT_FRESH_FRAME_TIMEOUT_MS,
@@ -1223,5 +1267,226 @@ mod tests {
         );
         let _ = sim2.close().await;
         local_srv_task.abort();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn webrtc_e2e_fake_offline_zero_key_completes_cleanly() {
+        let fake_cfg = AgentServerConfig {
+            host: "127.0.0.1".parse().unwrap(),
+            port: 0,
+            tls_cert: None,
+            tls_key: None,
+            provider: ProviderId::Fake,
+            voice_provider: VoiceProviderId::None,
+            voice_protocol: VoiceProtocol::None,
+            coordinate_space: CoordinateSpace::Auto,
+            dashscope_api_key: SecretApiKey::default(),
+            voice_api_key: SecretApiKey::default(),
+            dashscope_http_url: String::new(),
+            dashscope_realtime_ws_url: String::new(),
+            stt_url: None,
+            stt_model: String::new(),
+            stt_backend: None,
+            omni_model: String::new(),
+            omni_voice: String::new(),
+            cua_model: "demo".to_owned(),
+            frame_settle_threshold: DEFAULT_FRAME_SETTLE_THRESHOLD,
+            max_settle_ms: DEFAULT_MAX_SETTLE_MS,
+            fresh_frame_timeout_ms: DEFAULT_FRESH_FRAME_TIMEOUT_MS,
+            sliding_window_images: DEFAULT_SLIDING_WINDOW_IMAGES,
+            jpeg_quality: DEFAULT_JPEG_QUALITY,
+            omni_image_interval_ms: DEFAULT_OMNI_IMAGE_INTERVAL_MS,
+            max_cua_turns: DEFAULT_MAX_CUA_TURNS,
+            json_logs: false,
+            bridge_sidecar_url: None,
+            trace_dir: None,
+            trace_max_sessions: DEFAULT_TRACE_MAX_SESSIONS,
+        };
+        let (server_addr, _backend, server_task) = spawn_ephemeral_server(fake_cfg).await.unwrap();
+        let executor = Arc::new(RecordingActionExecutor::default());
+        let sim = SkyBridgeSimClient::connect(
+            SimConnectOptions {
+                base_url: format!("http://{server_addr}"),
+                ..SimConnectOptions::default()
+            },
+            executor.clone(),
+        )
+        .await
+        .unwrap();
+
+        let rgb = vec![90u8; 640 * 360 * 3];
+        sim.send_video_frame_rgb24(640, 360, &rgb, None)
+            .await
+            .unwrap();
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        sim.send_text_prompt("Offline zero-key demo check")
+            .await
+            .unwrap();
+
+        let mut task_done = false;
+        for i in 0..40 {
+            tokio::time::sleep(Duration::from_millis(30)).await;
+            let rgb_next = vec![(95 + (i % 6)) as u8; 640 * 360 * 3];
+            let _ = sim.send_video_frame_rgb24(640, 360, &rgb_next, None).await;
+            let mut rx = sim.server_events_rx.lock().await;
+            while let Ok(ev) = rx.try_recv() {
+                if let ServerWireEvent::MemoryUpdate {
+                    update: Some(m), ..
+                } = ev
+                {
+                    if m.upsert_tasks.iter().any(|t| t.state == TaskState::Done) {
+                        task_done = true;
+                    }
+                }
+            }
+            if task_done {
+                break;
+            }
+        }
+        assert!(task_done, "Zero-key Fake offline demo must complete cleanly");
+        let _ = sim.close().await;
+        server_task.abort();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn webrtc_e2e_safety_gate_denies_destructive_shell_and_loop_guard_aborts_stuck_loop() {
+        let mock_llm = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let llm_addr = mock_llm.local_addr().unwrap();
+        let mode = Arc::new(AtomicUsize::new(0)); // 0 = deny test, 1 = stuck loop test
+        let mode_srv = mode.clone();
+        let stuck_calls = Arc::new(AtomicUsize::new(0));
+        let stuck_calls_srv = stuck_calls.clone();
+
+        let llm_app = Router::new().route(
+            "/v1/chat/completions",
+            post(move |_body: axum::body::Bytes| {
+                let mode_srv = mode_srv.clone();
+                let stuck_calls_srv = stuck_calls_srv.clone();
+                async move {
+                    let items = if mode_srv.load(Ordering::SeqCst) == 0 {
+                        vec![
+                            (0, "data: {\"choices\":[{\"delta\":{\"content\":\"text rm -rf /\\n\"}}]}\n\n"),
+                            (0, "data: [DONE]\n\n"),
+                        ]
+                    } else {
+                        stuck_calls_srv.fetch_add(1, Ordering::SeqCst);
+                        vec![
+                            (0, "data: {\"choices\":[{\"delta\":{\"content\":\"move300,200\\nclick left\\n\"}}]}\n\n"),
+                            (0, "data: [DONE]\n\n"),
+                        ]
+                    };
+                    Response::builder()
+                        .header("content-type", "text/event-stream")
+                        .body(Body::from_stream(async_stream_chunks(items)))
+                        .unwrap()
+                }
+            }),
+        );
+        tokio::spawn(async move {
+            let _ = axum::serve(mock_llm, llm_app).await;
+        });
+
+        let cfg = AgentServerConfig {
+            host: "127.0.0.1".parse().unwrap(),
+            port: 0,
+            tls_cert: None,
+            tls_key: None,
+            provider: ProviderId::Local,
+            voice_provider: VoiceProviderId::None,
+            voice_protocol: VoiceProtocol::None,
+            coordinate_space: CoordinateSpace::Pixels,
+            dashscope_api_key: SecretApiKey::default(),
+            voice_api_key: SecretApiKey::default(),
+            dashscope_http_url: format!("http://{llm_addr}/v1/chat/completions"),
+            dashscope_realtime_ws_url: String::new(),
+            stt_url: None,
+            stt_model: String::new(),
+            stt_backend: None,
+            omni_model: String::new(),
+            omni_voice: String::new(),
+            cua_model: "local-test".to_owned(),
+            frame_settle_threshold: DEFAULT_FRAME_SETTLE_THRESHOLD,
+            max_settle_ms: 20,
+            fresh_frame_timeout_ms: 150,
+            sliding_window_images: DEFAULT_SLIDING_WINDOW_IMAGES,
+            jpeg_quality: DEFAULT_JPEG_QUALITY,
+            omni_image_interval_ms: DEFAULT_OMNI_IMAGE_INTERVAL_MS,
+            max_cua_turns: 16,
+            json_logs: false,
+            bridge_sidecar_url: None,
+            trace_dir: None,
+            trace_max_sessions: DEFAULT_TRACE_MAX_SESSIONS,
+        };
+        let (server_addr, _backend, server_task) = spawn_ephemeral_server(cfg).await.unwrap();
+        let executor = Arc::new(RecordingActionExecutor::default());
+        let sim = SkyBridgeSimClient::connect(
+            SimConnectOptions {
+                base_url: format!("http://{server_addr}"),
+                ..SimConnectOptions::default()
+            },
+            executor.clone(),
+        )
+        .await
+        .unwrap();
+
+        let static_rgb = vec![110u8; 640 * 360 * 3];
+        sim.send_video_frame_rgb24(640, 360, &static_rgb, None)
+            .await
+            .unwrap();
+        tokio::time::sleep(Duration::from_millis(30)).await;
+
+        // 1. SafetyGate deny test: `text rm -rf /` must NEVER be typed and must report safety block!
+        sim.send_text_prompt("Run dangerous delete").await.unwrap();
+        let mut saw_safety_error = false;
+        for _ in 0..40 {
+            tokio::time::sleep(Duration::from_millis(25)).await;
+            let mut rx = sim.server_events_rx.lock().await;
+            while let Ok(ev) = rx.try_recv() {
+                if let ServerWireEvent::Error { error } = ev {
+                    if error.message.contains("Safety gate blocked") {
+                        saw_safety_error = true;
+                    }
+                }
+            }
+            if saw_safety_error {
+                break;
+            }
+        }
+        assert!(saw_safety_error, "expected SafetyGate block error on rm -rf");
+        assert!(
+            executor.typed_text.lock().unwrap().is_empty(),
+            "destructive shell payload must NEVER reach executor"
+        );
+
+        // 2. LoopGuard stuck abort test: identical commands on static screen must abort well before 16 turns!
+        mode.store(1, Ordering::SeqCst);
+        sim.send_text_prompt("Keep clicking unresponsive button")
+            .await
+            .unwrap();
+        let mut saw_stuck_error = false;
+        for _ in 0..80 {
+            tokio::time::sleep(Duration::from_millis(25)).await;
+            let _ = sim.send_video_frame_rgb24(640, 360, &static_rgb, None).await;
+            let mut rx = sim.server_events_rx.lock().await;
+            while let Ok(ev) = rx.try_recv() {
+                if let ServerWireEvent::Error { error } = ev {
+                    if error.message.contains("stuck loop") {
+                        saw_stuck_error = true;
+                    }
+                }
+            }
+            if saw_stuck_error {
+                break;
+            }
+        }
+        assert!(saw_stuck_error, "expected LoopGuard stuck-loop abort error");
+        let calls = stuck_calls.load(Ordering::SeqCst);
+        assert!(
+            calls <= 4,
+            "LoopGuard must abort early (<= 4 turns), ran {calls} turns"
+        );
+
+        let _ = sim.close().await;
+        server_task.abort();
     }
 }

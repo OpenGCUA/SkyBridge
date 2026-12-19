@@ -278,7 +278,7 @@ impl OmniClientConfig {
     ) -> Self {
         Self {
             ws_url: cfg.voice_ws_url().to_owned(),
-            api_key: cfg.api_key().clone(),
+            api_key: cfg.effective_voice_api_key().clone(),
             model: cfg.omni_model.clone(),
             voice: cfg.omni_voice.clone(),
             image_interval: Duration::from_millis(cfg.omni_image_interval_ms),
@@ -340,7 +340,7 @@ impl OmniRealtimeClient {
                     actor_counter,
                 ));
             }
-            VoiceProtocol::None => {
+            VoiceProtocol::Stt | VoiceProtocol::None => {
                 tokio::spawn(crate::voice_realtime::run_noop_voice_actor(cmd_rx));
             }
         }

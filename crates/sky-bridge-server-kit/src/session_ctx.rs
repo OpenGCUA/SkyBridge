@@ -1,5 +1,6 @@
 use crate::capabilities::HostCapabilities;
 use crate::frame_sampler::{AdaptiveFrameSampler, SampledTurnFrame};
+use crate::trace::unix_now_ms;
 use anyhow::Result;
 use async_trait::async_trait;
 use sky_bridge_protocol::{
@@ -7,7 +8,7 @@ use sky_bridge_protocol::{
     MAX_SPOKEN_SUMMARY_BYTES, OgTurnStreamer, OgTurnSummary, Point, SessionHandle,
     SkyBridgeAgentBackend, SkyBridgeSessionHandler, TaskRecord, TaskSource,
 };
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex as StdMutex};
 use std::time::Duration;
 use tokio::sync::mpsc;
@@ -163,6 +164,8 @@ pub struct AgentSessionContext {
     handle: SessionHandle,
     sampler: AdaptiveFrameSampler,
     tts_observer: Option<Arc<dyn TtsObserver>>,
+    trace_dir: Option<PathBuf>,
+    mac_ntp_offset_ms: Arc<StdMutex<Option<i64>>>,
     turn_peer_errors: Arc<StdMutex<Vec<String>>>,
 }
 
@@ -182,8 +185,16 @@ impl AgentSessionContext {
             handle,
             sampler,
             tts_observer,
+            trace_dir: None,
+            mac_ntp_offset_ms: Arc::new(StdMutex::new(None)),
             turn_peer_errors: Arc::new(StdMutex::new(Vec::new())),
         }
+    }
+
+    /// Attach an optional trajectory trace root directory to this session context.
+    pub fn with_trace_dir(mut self, trace_dir: Option<PathBuf>) -> Self {
+        self.trace_dir = trace_dir;
+        self
     }
 
     pub fn session_id(&self) -> &str {
@@ -192,6 +203,16 @@ impl AgentSessionContext {
 
     pub fn raw_offer(&self) -> &BootstrapSessionOffer {
         &self.offer
+    }
+
+    /// Raw host session context string advertised inside `BootstrapSessionOffer`.
+    pub fn offer_context(&self) -> &str {
+        &self.offer.context
+    }
+
+    /// Configured trajectory trace directory, when enabled on the agent backend.
+    pub fn trace_dir(&self) -> Option<&Path> {
+        self.trace_dir.as_deref()
     }
 
     pub fn capabilities(&self) -> &HostCapabilities {
@@ -204,6 +225,47 @@ impl AgentSessionContext {
 
     pub fn sampler(&self) -> &AdaptiveFrameSampler {
         &self.sampler
+    }
+
+    /// Latest decoded H.264 video frame that passes the post-nack `+51 ms` freshness fence.
+    pub fn latest_frame(&self) -> Option<Arc<DecodedVideoFrame>> {
+        self.handle.latest_frame()
+    }
+
+    /// Latest decoded H.264 video frame regardless of the post-nack freshness fence.
+    pub fn latest_frame_unfiltered(&self) -> Option<Arc<DecodedVideoFrame>> {
+        self.handle.latest_frame_unfiltered()
+    }
+
+    /// Await a decoded H.264 frame strictly newer than `after_ntp_ms` and past the freshness fence.
+    pub async fn wait_fresh_frame_since_ntp(
+        &self,
+        after_ntp_ms: i64,
+        timeout: Duration,
+    ) -> Option<Arc<DecodedVideoFrame>> {
+        self.handle.wait_fresh_frame(after_ntp_ms, timeout).await
+    }
+
+    /// Tightest upper-bound estimate of `(mac_capture_ntp_ms - server_unix_ms)` observed from
+    /// incoming H.264 `STIME` SEI video frames in this session.
+    pub fn mac_ntp_offset_ms(&self) -> Option<i64> {
+        *self.mac_ntp_offset_ms.lock().unwrap()
+    }
+
+    /// Update the tracked `(mac_capture_ntp_ms - server_unix_ms)` offset from an incoming frame.
+    pub fn observe_video_frame_ntp(&self, capture_ntp_ms: i64) -> Option<i64> {
+        if capture_ntp_ms <= 0 {
+            return self.mac_ntp_offset_ms();
+        }
+        let sample_offset = capture_ntp_ms.saturating_sub(unix_now_ms() as i64);
+        let mut guard = self.mac_ntp_offset_ms.lock().unwrap();
+        let next = match *guard {
+            None => sample_offset,
+            Some(old) if (sample_offset - old).abs() > 5_000 => sample_offset,
+            Some(old) => old.max(sample_offset),
+        };
+        *guard = Some(next);
+        Some(next)
     }
 
     /// Sample a settled post-action (or `0 ms` initial) video frame automatically honoring
@@ -225,6 +287,22 @@ impl AgentSessionContext {
             streamer: self.handle.new_og_turn_streamer(capture_ntp_ms),
             peer_errors: Arc::clone(&self.turn_peer_errors),
         }
+    }
+
+    /// Convenience helper to emit a single `og` command line and await its [`TurnReceipt`].
+    pub async fn emit_og_line(
+        &self,
+        line: &str,
+        capture_ntp_ms: Option<i64>,
+        timeout: Duration,
+    ) -> Result<TurnReceipt> {
+        let ntp = capture_ntp_ms
+            .or_else(|| self.handle.latest_frame_unfiltered().map(|f| f.capture_ntp_ms))
+            .unwrap_or(0);
+        let mut turn = self.begin_og_turn(ntp);
+        let formatted = format!("{}\n", line.trim_end_matches(['\r', '\n']));
+        turn.push_delta(&formatted).await?;
+        turn.finish_with_timeout(timeout).await
     }
 
     pub fn record_peer_error(
@@ -274,6 +352,35 @@ impl AgentSessionContext {
             obs.on_tts_pcm24k(samples);
         }
         self.handle.push_tts_pcm24k_mono(samples).await
+    }
+
+    /// Alias for [`Self::push_tts_pcm24k`].
+    pub async fn send_tts_pcm24k(&self, samples: &[i16]) -> Result<()> {
+        self.push_tts_pcm24k(samples).await
+    }
+
+    pub async fn send_safety_started(&self, check_id: &str) -> Result<()> {
+        self.handle.send_safety_started(check_id).await
+    }
+
+    pub async fn send_safety_finished(
+        &self,
+        check_id: &str,
+        outcome: &str,
+        explanation: Option<&str>,
+    ) -> Result<()> {
+        self.handle
+            .send_safety_finished(check_id, outcome, explanation)
+            .await
+    }
+
+    pub async fn send_error(
+        &self,
+        message: &str,
+        code: Option<&str>,
+        client_event_id: Option<&str>,
+    ) -> Result<()> {
+        self.handle.send_error(message, code, client_event_id).await
     }
 
     pub fn clear_tts(&self) {
@@ -412,6 +519,7 @@ pub struct AgentKitBackend<A: SkyBridgeAgent> {
     agent: Arc<A>,
     sampler: AdaptiveFrameSampler,
     tts_observer: Option<Arc<dyn TtsObserver>>,
+    trace_dir: Option<PathBuf>,
 }
 
 impl<A: SkyBridgeAgent> AgentKitBackend<A> {
@@ -424,7 +532,13 @@ impl<A: SkyBridgeAgent> AgentKitBackend<A> {
             agent,
             sampler,
             tts_observer,
+            trace_dir: None,
         }
+    }
+
+    pub fn with_trace_dir(mut self, trace_dir: Option<PathBuf>) -> Self {
+        self.trace_dir = trace_dir;
+        self
     }
 
     pub fn agent(&self) -> &Arc<A> {
@@ -446,7 +560,8 @@ impl<A: SkyBridgeAgent> SkyBridgeAgentBackend for AgentKitBackend<A> {
             handle,
             self.sampler.clone(),
             self.tts_observer.clone(),
-        );
+        )
+        .with_trace_dir(self.trace_dir.clone());
         let (tx, rx) = mpsc::unbounded_channel();
         let agent = Arc::clone(&self.agent);
         let ctx_for_loop = ctx.clone();
@@ -517,6 +632,7 @@ impl SkyBridgeSessionHandler for KitSessionDemuxer {
                 let _ = self.tx.send(AgentInputEvent::AudioPcm16kMono { samples });
             }
             ClientEvent::VideoFrame(frame) => {
+                self.ctx.observe_video_frame_ntp(frame.capture_ntp_ms);
                 let _ = self.tx.send(AgentInputEvent::VideoFrame(frame));
             }
             ClientEvent::CommandResults { results, .. } => {

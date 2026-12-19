@@ -11,7 +11,7 @@ use sky_bridge_agent_server::config::{
     DEFAULT_FRESH_FRAME_TIMEOUT_MS, DEFAULT_JPEG_QUALITY, DEFAULT_MAX_CUA_TURNS,
     DEFAULT_OMNI_IMAGE_INTERVAL_MS, DEFAULT_SLIDING_WINDOW_IMAGES, OMNI_MODEL, OMNI_VOICE,
 };
-use sky_bridge_agent_server::providers::{CoordinateSpace, ProviderId, VoiceProtocol};
+use sky_bridge_agent_server::providers::{CoordinateSpace, ProviderId, VoiceProtocol, VoiceProviderId};
 use sky_bridge_agent_server::spawn_ephemeral_server;
 use sky_bridge_protocol::sim_client::{
     monotonic_uptime_sec, ActionExecutor, SimConnectOptions, SkyBridgeSimClient,
@@ -800,12 +800,17 @@ async fn offline_webrtc_stateful_calculator_137x42_burst_zero_stale_context() {
         port: 0,
         tls_cert: None,
         tls_key: None,
-        provider: ProviderId::Dashscope,
+        provider: ProviderId::DashScope,
+        voice_provider: VoiceProviderId::DashScope,
         voice_protocol: VoiceProtocol::DashScopeRealtime,
         coordinate_space: CoordinateSpace::Auto,
         dashscope_api_key: SecretApiKey::new("offline_unit_test_key"),
+        voice_api_key: SecretApiKey::new("offline_unit_test_key"),
         dashscope_http_url: format!("http://{llm_addr}/compatible-mode/v1/chat/completions"),
         dashscope_realtime_ws_url: "ws://127.0.0.1:9/unused".to_owned(),
+        stt_url: None,
+        stt_model: String::new(),
+        stt_backend: None,
         omni_model: OMNI_MODEL.to_owned(),
         omni_voice: OMNI_VOICE.to_owned(),
         cua_model: CUA_MODEL.to_owned(),
@@ -908,6 +913,9 @@ fn load_live_config() -> Result<AgentServerConfig> {
         tls_key: None,
         env_file,
         provider: None,
+        voice_provider: None,
+        stt_url: None,
+        stt_model: None,
         api_key: None,
         dashscope_api_key: None,
         cua_base_url: None,

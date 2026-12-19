@@ -1,7 +1,9 @@
 use crate::providers::{
-    CoordinateSpace, ProviderId, ResolvedCoordSpace, VoiceProtocol,
-    DEFAULT_DASHSCOPE_HTTP_URL as PROVIDERS_DASHSCOPE_HTTP_URL,
+    CoordinateSpace, ProviderId, ResolvedCoordSpace, SttBackendKind, VoiceProtocol,
+    VoiceProviderId, DEFAULT_DASHSCOPE_HTTP_URL as PROVIDERS_DASHSCOPE_HTTP_URL,
     DEFAULT_DASHSCOPE_REALTIME_WS_URL as PROVIDERS_DASHSCOPE_REALTIME_WS_URL,
+    DEFAULT_DEEPSEEK_STT_MODEL, DEFAULT_GEMINI_STT_MODEL, DEFAULT_OPENAI_STT_MODEL,
+    DEFAULT_WHISPER_LOCAL_MODEL,
 };
 use anyhow::{bail, Context, Result};
 use clap::Parser;
@@ -87,9 +89,21 @@ pub struct CliArgs {
     #[arg(long, env = "SKY_BRIDGE_ENV_FILE")]
     pub env_file: Option<PathBuf>,
 
-    /// Active provider preset (`dashscope | openai | gemini | openrouter | anthropic | deepseek | local`).
+    /// Active CUA provider preset (`dashscope | openai | gemini | openrouter | anthropic | deepseek | local | fake`).
     #[arg(long, env = "SKY_BRIDGE_PROVIDER")]
     pub provider: Option<String>,
+
+    /// Independent voice provider selector (`auto | dashscope | openai | gemini | stt | none`).
+    #[arg(long, env = "SKY_BRIDGE_VOICE_PROVIDER")]
+    pub voice_provider: Option<String>,
+
+    /// Optional loopback or custom OpenAI-compatible STT transcription URL (`whisper-local`).
+    #[arg(long, env = "SKY_BRIDGE_STT_URL")]
+    pub stt_url: Option<String>,
+
+    /// Optional STT model identifier override (`SKY_BRIDGE_STT_MODEL`).
+    #[arg(long, env = "SKY_BRIDGE_STT_MODEL")]
+    pub stt_model: Option<String>,
 
     /// Generic API key override for the selected provider (otherwise read from provider's `key_env`).
     #[arg(long, env = "SKY_BRIDGE_API_KEY", hide_env_values = true)]
@@ -235,6 +249,9 @@ impl fmt::Debug for CliArgs {
             .field("host", &self.host)
             .field("port", &self.port)
             .field("provider", &self.provider)
+            .field("voice_provider", &self.voice_provider)
+            .field("stt_url", &self.stt_url)
+            .field("stt_model", &self.stt_model)
             .field("api_key", &"[REDACTED]")
             .field("dashscope_api_key", &"[REDACTED]")
             .field("voice_model", &self.voice_model)
@@ -255,14 +272,23 @@ pub struct AgentServerConfig {
     pub tls_cert: Option<PathBuf>,
     pub tls_key: Option<PathBuf>,
     pub provider: ProviderId,
+    pub voice_provider: VoiceProviderId,
     pub voice_protocol: VoiceProtocol,
     pub coordinate_space: CoordinateSpace,
-    /// Active provider API key (kept under `dashscope_api_key` name for backward compatibility).
+    /// Active CUA provider API key (kept under `dashscope_api_key` name for backward compatibility).
     pub dashscope_api_key: SecretApiKey,
+    /// Independent API key for the active Voice/STT lane (may differ from CUA provider key!).
+    pub voice_api_key: SecretApiKey,
     /// Active provider CUA HTTP endpoint URL.
     pub dashscope_http_url: String,
-    /// Active provider Realtime Voice WebSocket URL (empty when `voice_protocol == None`).
+    /// Active provider Realtime Voice WebSocket URL (empty when not using realtime WS).
     pub dashscope_realtime_ws_url: String,
+    /// Optional STT HTTP endpoint override (e.g. loopback `whisper-local`).
+    pub stt_url: Option<String>,
+    /// Active STT model identifier when `voice_protocol == VoiceProtocol::Stt`.
+    pub stt_model: String,
+    /// Selected STT backend when `voice_protocol == VoiceProtocol::Stt`.
+    pub stt_backend: Option<SttBackendKind>,
     /// Active voice/realtime model identifier (empty when `voice_protocol == None`).
     pub omni_model: String,
     /// Active voice name (`Tina` for DashScope, `alloy` for OpenAI, `Puck` for Gemini).
@@ -280,6 +306,18 @@ pub struct AgentServerConfig {
     pub bridge_sidecar_url: Option<String>,
     pub trace_dir: Option<PathBuf>,
     pub trace_max_sessions: usize,
+}
+
+struct ResolvedVoiceLane {
+    voice_provider: VoiceProviderId,
+    voice_protocol: VoiceProtocol,
+    voice_api_key: SecretApiKey,
+    voice_ws_url: String,
+    omni_model: String,
+    omni_voice: String,
+    stt_url: Option<String>,
+    stt_model: String,
+    stt_backend: Option<SttBackendKind>,
 }
 
 impl AgentServerConfig {
@@ -300,39 +338,54 @@ impl AgentServerConfig {
                 }
             }
         }
+        Self::from_cli_with_lookup(args, |key| lookup_env_or_dotenv(key, &dotenv_vars))
+    }
 
+    /// Deterministic constructor taking an injectable environment lookup (used by unit tests
+    /// to avoid global `std::env` races).
+    pub fn from_cli_with_lookup<F>(args: CliArgs, lookup: F) -> Result<Self>
+    where
+        F: Fn(&str) -> Option<String>,
+    {
         let raw_provider = non_empty(args.provider)
-            .or_else(|| lookup_env_or_dotenv("SKY_BRIDGE_PROVIDER", &dotenv_vars))
-            .unwrap_or_else(|| ProviderId::Dashscope.as_str().to_owned());
+            .or_else(|| lookup("SKY_BRIDGE_PROVIDER"))
+            .unwrap_or_else(|| ProviderId::DashScope.as_str().to_owned());
         let provider = ProviderId::parse_str(&raw_provider).with_context(|| {
             format!(
-                "unsupported SKY_BRIDGE_PROVIDER '{raw_provider}' (expected one of: dashscope, openai, gemini, openrouter, anthropic, deepseek, local)"
+                "unsupported SKY_BRIDGE_PROVIDER '{raw_provider}' (expected one of: dashscope, openai, gemini, openrouter, anthropic, deepseek, local, fake)"
             )
         })?;
 
         let raw_api_key = non_empty(args.api_key)
             .or_else(|| {
-                if provider == ProviderId::Dashscope {
+                if provider == ProviderId::DashScope {
                     non_empty(args.dashscope_api_key.clone())
                 } else {
                     None
                 }
             })
-            .or_else(|| lookup_env_or_dotenv(provider.key_env(), &dotenv_vars))
+            .or_else(|| {
+                if !provider.key_env().is_empty() {
+                    lookup(provider.key_env())
+                } else {
+                    None
+                }
+            })
             .or_else(|| {
                 provider
                     .fallback_key_envs()
                     .iter()
-                    .find_map(|k| lookup_env_or_dotenv(k, &dotenv_vars))
+                    .find_map(|k| lookup(k))
             })
             .unwrap_or_default();
+        let cua_api_key = SecretApiKey::new(raw_api_key);
 
         let cua_http_url = non_empty(args.cua_base_url)
-            .or_else(|| lookup_env_or_dotenv("SKY_BRIDGE_CUA_BASE_URL", &dotenv_vars))
+            .or_else(|| lookup("SKY_BRIDGE_CUA_BASE_URL"))
             .or_else(|| {
-                if provider == ProviderId::Dashscope {
+                if provider == ProviderId::DashScope {
                     non_empty(args.dashscope_http_url)
-                        .or_else(|| lookup_env_or_dotenv("DASHSCOPE_HTTP_URL", &dotenv_vars))
+                        .or_else(|| lookup("DASHSCOPE_HTTP_URL"))
                 } else {
                     None
                 }
@@ -340,68 +393,68 @@ impl AgentServerConfig {
             .unwrap_or_else(|| provider.default_cua_http_url().to_owned());
 
         let cua_model = non_empty(args.sky_bridge_cua_model)
-            .or_else(|| lookup_env_or_dotenv("SKY_BRIDGE_CUA_MODEL", &dotenv_vars))
+            .or_else(|| lookup("SKY_BRIDGE_CUA_MODEL"))
             .or_else(|| non_empty(args.cua_model))
-            .or_else(|| lookup_env_or_dotenv("CUA_MODEL", &dotenv_vars))
+            .or_else(|| lookup("CUA_MODEL"))
             .unwrap_or_else(|| provider.default_cua_model().to_owned());
 
+        let raw_voice_provider = non_empty(args.voice_provider)
+            .or_else(|| lookup("SKY_BRIDGE_VOICE_PROVIDER"))
+            .unwrap_or_else(|| "auto".to_owned());
+        let configured_voice_provider = VoiceProviderId::from_str_loose(&raw_voice_provider)
+            .with_context(|| {
+                format!(
+                    "unsupported SKY_BRIDGE_VOICE_PROVIDER '{raw_voice_provider}' (expected one of: auto, dashscope, openai, gemini, stt, none)"
+                )
+            })?;
+
+        let stt_url = non_empty(args.stt_url).or_else(|| lookup("SKY_BRIDGE_STT_URL"));
+        let explicit_stt_model =
+            non_empty(args.stt_model).or_else(|| lookup("SKY_BRIDGE_STT_MODEL"));
+
         let raw_voice_model = non_empty(args.voice_model)
-            .or_else(|| lookup_env_or_dotenv("SKY_BRIDGE_VOICE_MODEL", &dotenv_vars))
+            .or_else(|| lookup("SKY_BRIDGE_VOICE_MODEL"))
             .or_else(|| {
-                if provider == ProviderId::Dashscope {
-                    non_empty(args.omni_model)
-                        .or_else(|| lookup_env_or_dotenv("OMNI_MODEL", &dotenv_vars))
+                if provider == ProviderId::DashScope
+                    || configured_voice_provider == VoiceProviderId::DashScope
+                {
+                    non_empty(args.omni_model).or_else(|| lookup("OMNI_MODEL"))
                 } else {
                     None
                 }
             });
 
-        let (voice_protocol, omni_model) = match raw_voice_model {
-            Some(m) if is_voice_disabled_sentinel(&m) => (VoiceProtocol::None, String::new()),
-            Some(m) => {
-                let proto = provider.default_voice_protocol();
-                if proto == VoiceProtocol::None {
-                    (VoiceProtocol::None, String::new())
+        let explicit_voice_ws_url = non_empty(args.voice_ws_url)
+            .or_else(|| lookup("SKY_BRIDGE_VOICE_WS_URL"))
+            .or_else(|| {
+                if provider == ProviderId::DashScope
+                    || configured_voice_provider == VoiceProviderId::DashScope
+                {
+                    non_empty(args.dashscope_realtime_ws_url)
+                        .or_else(|| lookup("DASHSCOPE_REALTIME_WS_URL"))
                 } else {
-                    (proto, m)
+                    None
                 }
-            }
-            None => match provider.default_voice_model() {
-                Some(def) => (provider.default_voice_protocol(), def.to_owned()),
-                None => (VoiceProtocol::None, String::new()),
-            },
-        };
+            });
 
-        let voice_ws_url = if voice_protocol == VoiceProtocol::None {
-            String::new()
-        } else {
-            non_empty(args.voice_ws_url)
-                .or_else(|| lookup_env_or_dotenv("SKY_BRIDGE_VOICE_WS_URL", &dotenv_vars))
-                .or_else(|| {
-                    if provider == ProviderId::Dashscope {
-                        non_empty(args.dashscope_realtime_ws_url).or_else(|| {
-                            lookup_env_or_dotenv("DASHSCOPE_REALTIME_WS_URL", &dotenv_vars)
-                        })
-                    } else {
-                        None
-                    }
-                })
-                .or_else(|| provider.default_voice_ws_url().map(str::to_owned))
-                .unwrap_or_default()
-        };
+        let explicit_voice_name =
+            non_empty(args.omni_voice).or_else(|| lookup("OMNI_VOICE"));
 
-        let default_voice_name = match voice_protocol {
-            VoiceProtocol::DashScopeRealtime => OMNI_VOICE,
-            VoiceProtocol::OpenAiRealtime => DEFAULT_OPENAI_VOICE,
-            VoiceProtocol::GeminiLive => DEFAULT_GEMINI_VOICE,
-            VoiceProtocol::None => "",
-        };
-        let omni_voice = non_empty(args.omni_voice)
-            .or_else(|| lookup_env_or_dotenv("OMNI_VOICE", &dotenv_vars))
-            .unwrap_or_else(|| default_voice_name.to_owned());
+        let voice_lane = resolve_voice_lane(
+            provider,
+            &cua_api_key,
+            configured_voice_provider,
+            raw_voice_model,
+            explicit_voice_ws_url,
+            explicit_voice_name,
+            stt_url,
+            explicit_stt_model,
+            &args.dashscope_api_key,
+            &lookup,
+        );
 
         let raw_coord_space = non_empty(args.coordinate_space)
-            .or_else(|| lookup_env_or_dotenv("SKY_BRIDGE_COORDINATE_SPACE", &dotenv_vars))
+            .or_else(|| lookup("SKY_BRIDGE_COORDINATE_SPACE"))
             .unwrap_or_else(|| "auto".to_owned());
         let coordinate_space = CoordinateSpace::parse_str(&raw_coord_space).with_context(|| {
             format!(
@@ -427,13 +480,18 @@ impl AgentServerConfig {
             tls_cert: args.tls_cert,
             tls_key: args.tls_key,
             provider,
-            voice_protocol,
+            voice_provider: voice_lane.voice_provider,
+            voice_protocol: voice_lane.voice_protocol,
             coordinate_space,
-            dashscope_api_key: SecretApiKey::new(raw_api_key),
+            dashscope_api_key: cua_api_key,
+            voice_api_key: voice_lane.voice_api_key,
             dashscope_http_url: cua_http_url,
-            dashscope_realtime_ws_url: voice_ws_url,
-            omni_model,
-            omni_voice,
+            dashscope_realtime_ws_url: voice_lane.voice_ws_url,
+            stt_url: voice_lane.stt_url,
+            stt_model: voice_lane.stt_model,
+            stt_backend: voice_lane.stt_backend,
+            omni_model: voice_lane.omni_model,
+            omni_voice: voice_lane.omni_voice,
             cua_model,
             frame_settle_threshold: args.frame_settle_threshold,
             max_settle_ms: args.max_settle_ms,
@@ -463,6 +521,14 @@ impl AgentServerConfig {
         &self.dashscope_api_key
     }
 
+    pub fn effective_voice_api_key(&self) -> &SecretApiKey {
+        if !self.voice_api_key.is_empty() {
+            &self.voice_api_key
+        } else {
+            &self.dashscope_api_key
+        }
+    }
+
     pub fn cua_http_url(&self) -> &str {
         &self.dashscope_http_url
     }
@@ -486,7 +552,7 @@ impl AgentServerConfig {
         if self.cua_model.trim().is_empty() {
             bail!("CUA model cannot be empty");
         }
-        if self.dashscope_http_url.trim().is_empty() {
+        if self.provider != ProviderId::Fake && self.dashscope_http_url.trim().is_empty() {
             bail!("CUA HTTP endpoint URL cannot be empty");
         }
         if self.voice_protocol == VoiceProtocol::DashScopeRealtime {
@@ -532,7 +598,239 @@ impl AgentServerConfig {
     }
 
     pub fn redact(&self, text: &str) -> String {
-        redact_secrets(text, self.dashscope_api_key.expose())
+        let step1 = redact_secrets(text, self.dashscope_api_key.expose());
+        redact_secrets(&step1, self.voice_api_key.expose())
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn resolve_voice_lane<F>(
+    cua_provider: ProviderId,
+    cua_api_key: &SecretApiKey,
+    configured: VoiceProviderId,
+    raw_voice_model: Option<String>,
+    explicit_voice_ws_url: Option<String>,
+    explicit_voice_name: Option<String>,
+    stt_url: Option<String>,
+    explicit_stt_model: Option<String>,
+    cli_dashscope_key: &Option<String>,
+    lookup: &F,
+) -> ResolvedVoiceLane
+where
+    F: Fn(&str) -> Option<String>,
+{
+    let disabled_lane = ResolvedVoiceLane {
+        voice_provider: VoiceProviderId::None,
+        voice_protocol: VoiceProtocol::None,
+        voice_api_key: SecretApiKey::default(),
+        voice_ws_url: String::new(),
+        omni_model: String::new(),
+        omni_voice: String::new(),
+        stt_url: stt_url.clone(),
+        stt_model: String::new(),
+        stt_backend: None,
+    };
+
+    if raw_voice_model
+        .as_deref()
+        .is_some_and(is_voice_disabled_sentinel)
+    {
+        return disabled_lane;
+    }
+
+    let lookup_provider_key = |p: ProviderId| -> SecretApiKey {
+        if p == cua_provider && !cua_api_key.is_empty() {
+            return cua_api_key.clone();
+        }
+        if p == ProviderId::DashScope {
+            if let Some(k) = non_empty(cli_dashscope_key.clone()) {
+                return SecretApiKey::new(k);
+            }
+        }
+        if !p.key_env().is_empty() {
+            if let Some(k) = lookup(p.key_env()) {
+                return SecretApiKey::new(k);
+            }
+        }
+        for fb in p.fallback_key_envs() {
+            if let Some(k) = lookup(fb) {
+                return SecretApiKey::new(k);
+            }
+        }
+        SecretApiKey::default()
+    };
+
+    let build_realtime = |vp: VoiceProviderId, p: ProviderId, key: SecretApiKey| -> ResolvedVoiceLane {
+        let proto = p.default_voice_protocol();
+        let model = raw_voice_model
+            .clone()
+            .or_else(|| p.default_voice_model().map(str::to_owned))
+            .unwrap_or_default();
+        let ws_url = explicit_voice_ws_url
+            .clone()
+            .or_else(|| p.default_voice_ws_url().map(str::to_owned))
+            .unwrap_or_default();
+        let default_voice = match proto {
+            VoiceProtocol::DashScopeRealtime => OMNI_VOICE,
+            VoiceProtocol::OpenAiRealtime => DEFAULT_OPENAI_VOICE,
+            VoiceProtocol::GeminiLive => DEFAULT_GEMINI_VOICE,
+            VoiceProtocol::Stt | VoiceProtocol::None => "",
+        };
+        let voice = explicit_voice_name
+            .clone()
+            .unwrap_or_else(|| default_voice.to_owned());
+        ResolvedVoiceLane {
+            voice_provider: vp,
+            voice_protocol: proto,
+            voice_api_key: key,
+            voice_ws_url: ws_url,
+            omni_model: model,
+            omni_voice: voice,
+            stt_url: stt_url.clone(),
+            stt_model: String::new(),
+            stt_backend: None,
+        }
+    };
+
+    let build_stt = |backend: SttBackendKind,
+                     key: SecretApiKey,
+                     url: Option<String>,
+                     default_model: &str|
+     -> ResolvedVoiceLane {
+        let model = explicit_stt_model
+            .clone()
+            .or_else(|| raw_voice_model.clone())
+            .unwrap_or_else(|| default_model.to_owned());
+        ResolvedVoiceLane {
+            voice_provider: VoiceProviderId::Stt,
+            voice_protocol: VoiceProtocol::Stt,
+            voice_api_key: key,
+            voice_ws_url: String::new(),
+            omni_model: model.clone(),
+            omni_voice: String::new(),
+            stt_url: url,
+            stt_model: model,
+            stt_backend: Some(backend),
+        }
+    };
+
+    match configured {
+        VoiceProviderId::None => disabled_lane,
+        VoiceProviderId::DashScope => {
+            build_realtime(VoiceProviderId::DashScope, ProviderId::DashScope, lookup_provider_key(ProviderId::DashScope))
+        }
+        VoiceProviderId::OpenAi => {
+            build_realtime(VoiceProviderId::OpenAi, ProviderId::OpenAi, lookup_provider_key(ProviderId::OpenAi))
+        }
+        VoiceProviderId::Gemini => {
+            build_realtime(VoiceProviderId::Gemini, ProviderId::Gemini, lookup_provider_key(ProviderId::Gemini))
+        }
+        VoiceProviderId::Stt => {
+            if let Some(url) = stt_url.clone() {
+                let key = lookup_provider_key(ProviderId::Local);
+                let key = if key.is_empty() {
+                    lookup_provider_key(ProviderId::OpenAi)
+                } else {
+                    key
+                };
+                return build_stt(
+                    SttBackendKind::OpenAiMultipart,
+                    key,
+                    Some(url),
+                    DEFAULT_WHISPER_LOCAL_MODEL,
+                );
+            }
+            let ds_key = lookup_provider_key(ProviderId::DeepSeek);
+            if cua_provider == ProviderId::DeepSeek || !ds_key.is_empty() {
+                return build_stt(
+                    SttBackendKind::DeepSeekAsr,
+                    ds_key,
+                    None,
+                    DEFAULT_DEEPSEEK_STT_MODEL,
+                );
+            }
+            let oai_key = lookup_provider_key(ProviderId::OpenAi);
+            if !oai_key.is_empty() {
+                return build_stt(
+                    SttBackendKind::OpenAiMultipart,
+                    oai_key,
+                    None,
+                    DEFAULT_OPENAI_STT_MODEL,
+                );
+            }
+            let gem_key = lookup_provider_key(ProviderId::Gemini);
+            if !gem_key.is_empty() {
+                return build_stt(
+                    SttBackendKind::GeminiInlineWav,
+                    gem_key,
+                    None,
+                    DEFAULT_GEMINI_STT_MODEL,
+                );
+            }
+            disabled_lane
+        }
+        VoiceProviderId::Auto => {
+            // 1. Offline Fake provider stays strictly zero-key / silent unless user overrides voice_provider.
+            if cua_provider == ProviderId::Fake {
+                return disabled_lane;
+            }
+            // 2. If active CUA provider has native Realtime WS, pair it directly.
+            match cua_provider {
+                ProviderId::DashScope => {
+                    return build_realtime(
+                        VoiceProviderId::DashScope,
+                        ProviderId::DashScope,
+                        cua_api_key.clone(),
+                    );
+                }
+                ProviderId::OpenAi => {
+                    return build_realtime(
+                        VoiceProviderId::OpenAi,
+                        ProviderId::OpenAi,
+                        cua_api_key.clone(),
+                    );
+                }
+                ProviderId::Gemini => {
+                    return build_realtime(
+                        VoiceProviderId::Gemini,
+                        ProviderId::Gemini,
+                        cua_api_key.clone(),
+                    );
+                }
+                // 3. DeepSeek Direct uses native DeepSeek ASR STT fallback reusing DEEPSEEK_API_KEY.
+                ProviderId::DeepSeek => {
+                    return build_stt(
+                        SttBackendKind::DeepSeekAsr,
+                        cua_api_key.clone(),
+                        stt_url.clone(),
+                        DEFAULT_DEEPSEEK_STT_MODEL,
+                    );
+                }
+                _ => {}
+            }
+            // 4. Loopback `whisper-local` if `SKY_BRIDGE_STT_URL` is configured.
+            if let Some(url) = stt_url.clone() {
+                let key = lookup_provider_key(ProviderId::Local);
+                return build_stt(
+                    SttBackendKind::OpenAiMultipart,
+                    key,
+                    Some(url),
+                    DEFAULT_WHISPER_LOCAL_MODEL,
+                );
+            }
+            // 5. Cross-provider Realtime pairing if another Realtime provider's key is present in env.
+            for (vp, p) in [
+                (VoiceProviderId::OpenAi, ProviderId::OpenAi),
+                (VoiceProviderId::Gemini, ProviderId::Gemini),
+                (VoiceProviderId::DashScope, ProviderId::DashScope),
+            ] {
+                let key = lookup_provider_key(p);
+                if !key.is_empty() {
+                    return build_realtime(vp, p, key);
+                }
+            }
+            disabled_lane
+        }
     }
 }
 
@@ -660,12 +958,17 @@ mod tests {
             port: DEFAULT_PORT,
             tls_cert: None,
             tls_key: None,
-            provider: ProviderId::Dashscope,
+            provider: ProviderId::DashScope,
+            voice_provider: VoiceProviderId::DashScope,
             voice_protocol: VoiceProtocol::DashScopeRealtime,
             coordinate_space: CoordinateSpace::Auto,
             dashscope_api_key: SecretApiKey::new("unit_test_dummy_key"),
+            voice_api_key: SecretApiKey::new("unit_test_dummy_key"),
             dashscope_http_url: DEFAULT_DASHSCOPE_HTTP_URL.to_owned(),
             dashscope_realtime_ws_url: DEFAULT_DASHSCOPE_REALTIME_WS_URL.to_owned(),
+            stt_url: None,
+            stt_model: String::new(),
+            stt_backend: None,
             omni_model: OMNI_MODEL.to_owned(),
             omni_voice: OMNI_VOICE.to_owned(),
             cua_model: CUA_MODEL.to_owned(),
@@ -679,6 +982,45 @@ mod tests {
             json_logs: false,
             bridge_sidecar_url: None,
             trace_dir: None,
+            trace_max_sessions: DEFAULT_TRACE_MAX_SESSIONS,
+        }
+    }
+
+    fn empty_cli() -> CliArgs {
+        CliArgs {
+            host: DEFAULT_HOST.to_owned(),
+            port: DEFAULT_PORT,
+            tls_cert: None,
+            tls_key: None,
+            env_file: None,
+            provider: None,
+            voice_provider: None,
+            stt_url: None,
+            stt_model: None,
+            api_key: None,
+            dashscope_api_key: None,
+            cua_base_url: None,
+            dashscope_http_url: None,
+            voice_ws_url: None,
+            dashscope_realtime_ws_url: None,
+            voice_model: None,
+            omni_model: None,
+            omni_voice: None,
+            sky_bridge_cua_model: None,
+            cua_model: None,
+            coordinate_space: None,
+            frame_settle_threshold: DEFAULT_FRAME_SETTLE_THRESHOLD,
+            max_settle_ms: DEFAULT_MAX_SETTLE_MS,
+            fresh_frame_timeout_ms: DEFAULT_FRESH_FRAME_TIMEOUT_MS,
+            sliding_window_images: DEFAULT_SLIDING_WINDOW_IMAGES,
+            jpeg_quality: DEFAULT_JPEG_QUALITY,
+            omni_image_interval_ms: DEFAULT_OMNI_IMAGE_INTERVAL_MS,
+            max_cua_turns: DEFAULT_MAX_CUA_TURNS,
+            json_logs: false,
+            bridge_sidecar_url: DEFAULT_BRIDGE_SIDECAR_URL.to_owned(),
+            no_bridge_sidecar: true,
+            trace_dir: PathBuf::from(DEFAULT_TRACE_DIR),
+            no_model_trace: true,
             trace_max_sessions: DEFAULT_TRACE_MAX_SESSIONS,
         }
     }
@@ -709,7 +1051,7 @@ mod tests {
     }
 
     #[test]
-    fn rejects_cherry_voice_on_dashscope_and_allows_keyless_local_provider() {
+    fn rejects_cherry_voice_on_dashscope_and_allows_keyless_local_and_fake_providers() {
         let mut cfg = base_test_config();
         cfg.omni_voice = "Cherry".to_owned();
         assert!(cfg.validate().is_err());
@@ -717,7 +1059,6 @@ mod tests {
         cfg.omni_voice = OMNI_VOICE.to_owned();
         assert!(cfg.validate().is_ok());
 
-        // Local provider allows empty API key & VoiceProtocol::None without failing validation.
         cfg.provider = ProviderId::Local;
         cfg.voice_protocol = VoiceProtocol::None;
         cfg.dashscope_api_key = SecretApiKey::new("");
@@ -726,29 +1067,72 @@ mod tests {
         cfg.dashscope_http_url = ProviderId::Local.default_cua_http_url().to_owned();
         cfg.cua_model = ProviderId::Local.default_cua_model().to_owned();
         assert!(cfg.validate().is_ok());
+
+        // Fake provider allows zero key and empty HTTP URL.
+        let mut fake_env = HashMap::new();
+        fake_env.insert("SKY_BRIDGE_PROVIDER".to_owned(), "fake".to_owned());
+        let fake_cfg =
+            AgentServerConfig::from_cli_with_lookup(empty_cli(), |k| fake_env.get(k).cloned())
+                .unwrap();
+        assert_eq!(fake_cfg.provider, ProviderId::Fake);
+        assert_eq!(fake_cfg.cua_model, "demo");
+        assert_eq!(fake_cfg.voice_protocol, VoiceProtocol::None);
     }
 
     #[test]
-    fn loads_multi_provider_dotenv_config_cleanly() {
-        let tmp = std::env::temp_dir().join(format!(
-            "skybridge_cfg_test_{}.env",
-            uuid::Uuid::new_v4().simple()
-        ));
-        std::fs::write(
-            &tmp,
-            "SKY_BRIDGE_PROVIDER=anthropic\nANTHROPIC_API_KEY=sk-ant-test-12345678\nSKY_BRIDGE_CUA_MODEL=claude-sonnet-4-20250514\n",
-        )
-        .unwrap();
+    fn resolves_cross_provider_voice_pairing_and_stt_fallbacks() {
+        // 1. Anthropic CUA alone -> VoiceProtocol::None
+        let mut env1 = HashMap::new();
+        env1.insert("SKY_BRIDGE_PROVIDER".to_owned(), "anthropic".to_owned());
+        env1.insert("ANTHROPIC_API_KEY".to_owned(), "sk-ant-test-12345678".to_owned());
+        env1.insert("SKY_BRIDGE_CUA_MODEL".to_owned(), "claude-haiku-5-5".to_owned());
+        let cfg1 =
+            AgentServerConfig::from_cli_with_lookup(empty_cli(), |k| env1.get(k).cloned()).unwrap();
+        assert_eq!(cfg1.provider, ProviderId::Anthropic);
+        assert_eq!(cfg1.voice_protocol, VoiceProtocol::None);
+        assert_eq!(cfg1.resolved_coord_space(), ResolvedCoordSpace::Pixels);
 
-        let args = CliArgs::parse_from(["omni-deepseek-cascade", "--env-file", tmp.to_str().unwrap()]);
-        let cfg = AgentServerConfig::from_cli(args).unwrap();
-        assert_eq!(cfg.provider, ProviderId::Anthropic);
-        assert_eq!(cfg.voice_protocol, VoiceProtocol::None);
-        assert_eq!(cfg.cua_model, "claude-sonnet-4-20250514");
-        assert_eq!(cfg.cua_http_url(), ProviderId::Anthropic.default_cua_http_url());
-        assert_eq!(cfg.api_key().expose(), "sk-ant-test-12345678");
-        assert_eq!(cfg.resolved_coord_space(), ResolvedCoordSpace::Pixels);
+        // 2. Anthropic CUA + OpenAI Realtime voice pairing via env auto-detect
+        let mut env2 = env1.clone();
+        env2.insert("OPENAI_API_KEY".to_owned(), "sk-oai-voice-key".to_owned());
+        let cfg2 =
+            AgentServerConfig::from_cli_with_lookup(empty_cli(), |k| env2.get(k).cloned()).unwrap();
+        assert_eq!(cfg2.provider, ProviderId::Anthropic);
+        assert_eq!(cfg2.voice_provider, VoiceProviderId::OpenAi);
+        assert_eq!(cfg2.voice_protocol, VoiceProtocol::OpenAiRealtime);
+        assert_eq!(cfg2.api_key().expose(), "sk-ant-test-12345678");
+        assert_eq!(cfg2.effective_voice_api_key().expose(), "sk-oai-voice-key");
 
-        let _ = std::fs::remove_file(&tmp);
+        // 3. DeepSeek Direct -> automatic DeepSeek ASR STT fallback
+        let mut env3 = HashMap::new();
+        env3.insert("SKY_BRIDGE_PROVIDER".to_owned(), "deepseek".to_owned());
+        env3.insert("DEEPSEEK_API_KEY".to_owned(), "sk-ds-direct-key".to_owned());
+        let cfg3 =
+            AgentServerConfig::from_cli_with_lookup(empty_cli(), |k| env3.get(k).cloned()).unwrap();
+        assert_eq!(cfg3.provider, ProviderId::DeepSeek);
+        assert_eq!(cfg3.voice_protocol, VoiceProtocol::Stt);
+        assert_eq!(cfg3.stt_backend, Some(SttBackendKind::DeepSeekAsr));
+        assert_eq!(cfg3.stt_model, "deepseek:asr");
+
+        // 4. Local CUA + loopback SKY_BRIDGE_STT_URL -> whisper-local STT
+        let mut env4 = HashMap::new();
+        env4.insert("SKY_BRIDGE_PROVIDER".to_owned(), "local".to_owned());
+        env4.insert(
+            "SKY_BRIDGE_STT_URL".to_owned(),
+            "http://127.0.0.1:8080/v1/audio/transcriptions".to_owned(),
+        );
+        let cfg4 =
+            AgentServerConfig::from_cli_with_lookup(empty_cli(), |k| env4.get(k).cloned()).unwrap();
+        assert_eq!(cfg4.provider, ProviderId::Local);
+        assert_eq!(cfg4.voice_protocol, VoiceProtocol::Stt);
+        assert_eq!(cfg4.stt_backend, Some(SttBackendKind::OpenAiMultipart));
+        assert_eq!(cfg4.stt_model, "whisper-local");
+
+        // 5. Explicit SKY_BRIDGE_VOICE_PROVIDER=none disables voice even when keys exist
+        let mut env5 = env2.clone();
+        env5.insert("SKY_BRIDGE_VOICE_PROVIDER".to_owned(), "none".to_owned());
+        let cfg5 =
+            AgentServerConfig::from_cli_with_lookup(empty_cli(), |k| env5.get(k).cloned()).unwrap();
+        assert_eq!(cfg5.voice_protocol, VoiceProtocol::None);
     }
 }

@@ -12,7 +12,7 @@ use crate::trajectories::{
 };
 use crate::upstream_router::{BridgeRoutingMode, DynamicUpstreamTarget};
 use axum::body::Bytes;
-use axum::extract::{Path as AxumPath, State};
+use axum::extract::{Path as AxumPath, Query, State};
 use axum::http::{header, HeaderMap, HeaderValue, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
@@ -20,6 +20,10 @@ use axum::{Json, Router};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use sky_bridge_protocol::RunningSplitProxy;
+use sky_bridge_server_kit::lanes::discover_models;
+use sky_bridge_server_kit::providers::{
+    all_presets, preset as provider_preset, ProviderId, ProviderPresetSpec, VoiceProviderId,
+};
 use std::collections::{BTreeMap, HashSet};
 use std::fs;
 use std::net::SocketAddr;
@@ -148,126 +152,25 @@ pub struct ProviderPresetStatus {
     pub key_hint: Option<String>,
     pub key_help_url: Option<String>,
     pub voice_supported: bool,
+    pub realtime_voice_supported: bool,
+    pub stt_supported: bool,
     pub default_voice_model: Option<String>,
     pub default_cua_model: String,
     pub default_base_url: String,
     pub custom_base_url_supported: bool,
+    pub curated_cua_models: Vec<String>,
 }
 
-#[derive(Clone, Copy, Debug)]
-struct ProviderPresetMeta {
-    id: &'static str,
-    name: &'static str,
-    key_env: &'static str,
-    fallback_key_envs: &'static [&'static str],
-    key_required: bool,
-    key_help_url: Option<&'static str>,
-    voice_supported: bool,
-    default_voice_model: Option<&'static str>,
-    default_cua_model: &'static str,
-    default_base_url: &'static str,
+fn find_provider_preset(raw: &str) -> Option<&'static ProviderPresetSpec> {
+    ProviderId::from_str_loose(raw).map(provider_preset)
 }
 
-const PROVIDER_PRESETS: &[ProviderPresetMeta] = &[
-    ProviderPresetMeta {
-        id: "dashscope",
-        name: "DashScope (Qwen Omni + DeepSeek)",
-        key_env: "DASHSCOPE_API_KEY",
-        fallback_key_envs: &[],
-        key_required: true,
-        key_help_url: Some("https://bailian.console.aliyun.com/?apiKey=1"),
-        voice_supported: true,
-        default_voice_model: Some("qwen3.8-omni-flash-realtime"),
-        default_cua_model: "deepseek-v4.1-flash-1214",
-        default_base_url: "https://dashscope.aliyuncs.com/compatible-mode/v1/chat/completions",
-    },
-    ProviderPresetMeta {
-        id: "openai",
-        name: "OpenAI (Realtime + Vision)",
-        key_env: "OPENAI_API_KEY",
-        fallback_key_envs: &[],
-        key_required: true,
-        key_help_url: Some("https://platform.openai.com/api-keys"),
-        voice_supported: true,
-        default_voice_model: Some("gpt-realtime"),
-        default_cua_model: "gpt-4o",
-        default_base_url: "https://api.openai.com/v1/chat/completions",
-    },
-    ProviderPresetMeta {
-        id: "gemini",
-        name: "Google Gemini (Live + Vision)",
-        key_env: "GEMINI_API_KEY",
-        fallback_key_envs: &["GOOGLE_API_KEY"],
-        key_required: true,
-        key_help_url: Some("https://aistudio.google.com/apikey"),
-        voice_supported: true,
-        default_voice_model: Some("gemini-2.5-flash-native-audio-preview"),
-        default_cua_model: "gemini-2.5-flash",
-        default_base_url: "https://generativelanguage.googleapis.com/v1beta/openai/chat/completions",
-    },
-    ProviderPresetMeta {
-        id: "openrouter",
-        name: "OpenRouter (Claude / Gemini / Qwen / GPT)",
-        key_env: "OPENROUTER_API_KEY",
-        fallback_key_envs: &[],
-        key_required: true,
-        key_help_url: Some("https://openrouter.ai/keys"),
-        voice_supported: false,
-        default_voice_model: None,
-        default_cua_model: "anthropic/claude-sonnet-4",
-        default_base_url: "https://openrouter.ai/api/v1/chat/completions",
-    },
-    ProviderPresetMeta {
-        id: "anthropic",
-        name: "Anthropic Claude",
-        key_env: "ANTHROPIC_API_KEY",
-        fallback_key_envs: &["CLAUDE_API_KEY"],
-        key_required: true,
-        key_help_url: Some("https://console.anthropic.com/settings/keys"),
-        voice_supported: false,
-        default_voice_model: None,
-        default_cua_model: "claude-sonnet-4-20250514",
-        default_base_url: "https://api.anthropic.com/v1/messages",
-    },
-    ProviderPresetMeta {
-        id: "deepseek",
-        name: "DeepSeek Direct",
-        key_env: "DEEPSEEK_API_KEY",
-        fallback_key_envs: &[],
-        key_required: true,
-        key_help_url: Some("https://platform.deepseek.com/api_keys"),
-        voice_supported: false,
-        default_voice_model: None,
-        default_cua_model: "deepseek-flash",
-        default_base_url: "https://api.deepseek.com/chat/completions",
-    },
-    ProviderPresetMeta {
-        id: "local",
-        name: "Local / OpenAI-Compatible (Ollama, LM Studio, vLLM)",
-        key_env: "OPENAI_COMPATIBLE_API_KEY",
-        fallback_key_envs: &["OLLAMA_API_KEY"],
-        key_required: false,
-        key_help_url: None,
-        voice_supported: false,
-        default_voice_model: None,
-        default_cua_model: "qwen3-vl:4b-instruct",
-        default_base_url: "http://127.0.0.1:11434/v1/chat/completions",
-    },
-];
-
-fn find_provider_preset(raw: &str) -> Option<&'static ProviderPresetMeta> {
-    let lower = raw.trim().to_ascii_lowercase();
-    let canonical = match lower.as_str() {
-        "dashscope" | "bailian" | "qwen" | "qwen-omni" => "dashscope",
-        "openai" | "openai-realtime" => "openai",
-        "gemini" | "google" | "gemini-live" => "gemini",
-        "openrouter" => "openrouter",
-        "anthropic" | "claude" => "anthropic",
-        "deepseek" => "deepseek",
-        "local" | "ollama" | "lmstudio" | "vllm" | "openai-compatible" | "custom" => "local",
-        _ => return None,
-    };
-    PROVIDER_PRESETS.iter().find(|p| p.id == canonical)
+#[derive(Debug, Deserialize)]
+pub struct ModelsDiscoveryQuery {
+    #[serde(default)]
+    pub provider: Option<String>,
+    #[serde(default)]
+    pub base_url: Option<String>,
 }
 
 #[derive(Clone, Debug)]
@@ -281,6 +184,8 @@ struct ManagedAgentStatusSnapshot {
     voice_model: Option<String>,
     base_url: Option<String>,
     voice_supported: bool,
+    voice_provider: String,
+    stt_url: Option<String>,
     providers: Vec<ProviderPresetStatus>,
 }
 
@@ -298,12 +203,17 @@ pub struct LocalAgentActionRequest {
     #[serde(default)]
     pub base_url: Option<String>,
     #[serde(default)]
+    pub voice_provider: Option<String>,
+    #[serde(default)]
+    pub stt_url: Option<String>,
+    #[serde(default)]
     pub dashscope_api_key: Option<String>,
 }
 
 pub fn build_admin_router(state: Arc<BridgeControlState>) -> Router {
     Router::new()
         .route("/admin/v1/status", get(handle_status))
+        .route("/admin/v1/models", get(handle_list_models))
         .route("/admin/v1/switch", post(handle_switch))
         .route("/admin/v1/audio", post(handle_audio_toggle))
         .route("/admin/v1/presets", post(handle_presets))
@@ -477,11 +387,108 @@ async fn handle_status(State(state): State<Arc<BridgeControlState>>) -> impl Int
             "managed_local_agent_voice_model": managed_snapshot.voice_model,
             "managed_local_agent_base_url": managed_snapshot.base_url,
             "managed_local_agent_voice_supported": managed_snapshot.voice_supported,
+            "managed_local_agent_voice_provider": managed_snapshot.voice_provider,
+            "managed_local_agent_stt_url": managed_snapshot.stt_url,
             "managed_local_agent_providers": managed_snapshot.providers,
             "trace_dir": trace_dir,
             "trajectory_count": trajectory_count,
         })),
     )
+}
+
+async fn handle_list_models(
+    State(state): State<Arc<BridgeControlState>>,
+    Query(query): Query<ModelsDiscoveryQuery>,
+) -> Response {
+    let Some(raw_provider) = query.provider.as_deref().map(str::trim) else {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({
+                "ok": false,
+                "error": "missing required query parameter 'provider'",
+            })),
+        )
+            .into_response();
+    };
+    if raw_provider.is_empty() {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({
+                "ok": false,
+                "error": "query parameter 'provider' cannot be empty",
+            })),
+        )
+            .into_response();
+    }
+    let Some(provider_id) = ProviderId::from_str_loose(raw_provider) else {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({
+                "ok": false,
+                "error": format!("unsupported provider '{raw_provider}'"),
+            })),
+        )
+            .into_response();
+    };
+
+    let env_map = state
+        .managed_agent_spec
+        .as_ref()
+        .and_then(|s| s.env_file.as_deref())
+        .map(read_env_map)
+        .unwrap_or_default();
+    let active_provider_id = lookup_env_key(&env_map, "SKY_BRIDGE_PROVIDER")
+        .and_then(|raw| ProviderId::from_str_loose(&raw))
+        .unwrap_or(ProviderId::DashScope);
+
+    let spec = provider_preset(provider_id);
+    let stored_key = resolve_provider_key(&env_map, spec);
+    let effective_base_url = query
+        .base_url
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToOwned::to_owned)
+        .or_else(|| {
+            if active_provider_id == provider_id {
+                lookup_env_key(&env_map, "SKY_BRIDGE_CUA_BASE_URL").or_else(|| {
+                    if provider_id == ProviderId::DashScope {
+                        lookup_env_key(&env_map, "DASHSCOPE_HTTP_URL")
+                    } else {
+                        None
+                    }
+                })
+            } else {
+                None
+            }
+        });
+
+    match discover_models(
+        provider_id,
+        effective_base_url.as_deref(),
+        stored_key.as_deref(),
+    )
+    .await
+    {
+        Ok(models) => (
+            StatusCode::OK,
+            Json(json!({
+                "ok": true,
+                "provider": provider_id.as_str(),
+                "models": models,
+            })),
+        )
+            .into_response(),
+        Err(err) => (
+            StatusCode::BAD_GATEWAY,
+            Json(json!({
+                "ok": false,
+                "provider": provider_id.as_str(),
+                "error": format!("model discovery failed: {err}"),
+            })),
+        )
+            .into_response(),
+    }
 }
 
 async fn handle_switch(
@@ -649,6 +656,8 @@ fn local_agent_ok_response(running: bool, snapshot: &ManagedAgentStatusSnapshot)
             "managed_local_agent_voice_model": snapshot.voice_model,
             "managed_local_agent_base_url": snapshot.base_url,
             "managed_local_agent_voice_supported": snapshot.voice_supported,
+            "managed_local_agent_voice_provider": snapshot.voice_provider,
+            "managed_local_agent_stt_url": snapshot.stt_url,
             "managed_local_agent_providers": snapshot.providers,
         })),
     )
@@ -662,13 +671,13 @@ fn apply_local_agent_config_update(
     let mut env_map = read_env_map(env_path);
     let prev_map = env_map.clone();
 
-    let prev_provider_id = env_map
+    let default_spec = provider_preset(ProviderId::DashScope);
+    let prev_spec = env_map
         .get("SKY_BRIDGE_PROVIDER")
         .and_then(|s| find_provider_preset(s))
-        .unwrap_or(&PROVIDER_PRESETS[0])
-        .id;
+        .unwrap_or(default_spec);
 
-    let target_meta = if let Some(raw_p) = req.provider.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+    let target_spec = if let Some(raw_p) = req.provider.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
         let Some(found) = find_provider_preset(raw_p) else {
             return Err((
                 StatusCode::BAD_REQUEST,
@@ -680,13 +689,16 @@ fn apply_local_agent_config_update(
         && req.api_key.is_none()
         && req.action == "save_key"
     {
-        &PROVIDER_PRESETS[0]
+        default_spec
     } else {
-        find_provider_preset(prev_provider_id).unwrap_or(&PROVIDER_PRESETS[0])
+        prev_spec
     };
 
-    let switched_provider = target_meta.id != prev_provider_id;
-    env_map.insert("SKY_BRIDGE_PROVIDER".to_owned(), target_meta.id.to_owned());
+    let switched_provider = target_spec.id != prev_spec.id;
+    env_map.insert(
+        "SKY_BRIDGE_PROVIDER".to_owned(),
+        target_spec.id.as_str().to_owned(),
+    );
 
     // When switching to a different provider, clear stale model/endpoint overrides unless explicitly provided.
     if switched_provider {
@@ -732,6 +744,42 @@ fn apply_local_agent_config_update(
         }
     }
 
+    if let Some(raw_vp) = req.voice_provider.as_deref() {
+        let clean = sanitize_env_val(raw_vp);
+        if clean.is_empty() {
+            env_map.remove("SKY_BRIDGE_VOICE_PROVIDER");
+        } else {
+            let Some(parsed_vp) = VoiceProviderId::from_str_loose(&clean) else {
+                return Err((
+                    StatusCode::BAD_REQUEST,
+                    format!("unsupported voice_provider '{clean}'"),
+                ));
+            };
+            if parsed_vp == VoiceProviderId::Auto {
+                env_map.remove("SKY_BRIDGE_VOICE_PROVIDER");
+            } else {
+                env_map.insert(
+                    "SKY_BRIDGE_VOICE_PROVIDER".to_owned(),
+                    parsed_vp.as_str().to_owned(),
+                );
+            }
+        }
+    }
+
+    if let Some(raw_stt) = req.stt_url.as_deref() {
+        let clean = sanitize_env_val(raw_stt);
+        if clean.is_empty() {
+            env_map.remove("SKY_BRIDGE_STT_URL");
+        } else if !clean.starts_with("http://") && !clean.starts_with("https://") {
+            return Err((
+                StatusCode::BAD_REQUEST,
+                "stt_url must start with http:// or https://".to_owned(),
+            ));
+        } else {
+            env_map.insert("SKY_BRIDGE_STT_URL".to_owned(), clean);
+        }
+    }
+
     let supplied_key = req
         .api_key
         .as_deref()
@@ -739,7 +787,19 @@ fn apply_local_agent_config_update(
         .map(sanitize_env_val)
         .filter(|s| !s.is_empty());
     if let Some(key) = supplied_key {
-        env_map.insert(target_meta.key_env.to_owned(), key);
+        if target_spec.key_env.is_empty() {
+            if req.action == "save_key" {
+                return Err((
+                    StatusCode::BAD_REQUEST,
+                    format!(
+                        "provider '{}' does not require or accept an API key",
+                        target_spec.id.as_str()
+                    ),
+                ));
+            }
+        } else {
+            env_map.insert(target_spec.key_env.to_owned(), key);
+        }
     }
 
     let changed = env_map != prev_map;
@@ -821,7 +881,8 @@ async fn handle_local_agent(
 
     if req.action == "clear_key" {
         let current_snapshot = inspect_managed_agent_status(Some(spec));
-        let target_meta = if let Some(raw_p) = req.provider.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        let default_spec = provider_preset(ProviderId::DashScope);
+        let target_spec = if let Some(raw_p) = req.provider.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
             let Some(found) = find_provider_preset(raw_p) else {
                 return (
                     StatusCode::BAD_REQUEST,
@@ -831,11 +892,11 @@ async fn handle_local_agent(
             };
             found
         } else {
-            find_provider_preset(&current_snapshot.provider).unwrap_or(&PROVIDER_PRESETS[0])
+            find_provider_preset(&current_snapshot.provider).unwrap_or(default_spec)
         };
 
         let clearing_active_required =
-            target_meta.id == current_snapshot.provider && target_meta.key_required;
+            target_spec.id.as_str() == current_snapshot.provider && target_spec.key_required;
         if clearing_active_required {
             if let Some(mut child) = guard.take() {
                 let _ = child.kill().await;
@@ -844,8 +905,10 @@ async fn handle_local_agent(
         }
         if let Some(env_path) = spec.env_file.as_ref() {
             let mut env_map = read_env_map(env_path);
-            env_map.remove(target_meta.key_env);
-            for fb in target_meta.fallback_key_envs {
+            if !target_spec.key_env.is_empty() {
+                env_map.remove(target_spec.key_env);
+            }
+            for fb in target_spec.fallback_key_envs {
                 env_map.remove(*fb);
             }
             if env_map.is_empty() {
@@ -875,13 +938,15 @@ async fn handle_local_agent(
         return local_agent_ok_response(false, &snapshot);
     }
 
-    // "start": apply any supplied provider/key/model/base_url config updates first
+    // "start": apply any supplied provider/key/model/base_url/voice config updates first
     let has_inline_updates = req.provider.is_some()
         || req.api_key.is_some()
         || req.dashscope_api_key.is_some()
         || req.cua_model.is_some()
         || req.voice_model.is_some()
-        || req.base_url.is_some();
+        || req.base_url.is_some()
+        || req.voice_provider.is_some()
+        || req.stt_url.is_some();
     let mut config_changed = false;
     if has_inline_updates {
         if let Some(env_path) = spec.env_file.as_ref() {
@@ -904,6 +969,8 @@ async fn handle_local_agent(
                 "managed_local_agent_provider": snapshot.provider,
                 "managed_local_agent_key_configured": false,
                 "managed_local_agent_ready_to_start": false,
+                "managed_local_agent_voice_provider": snapshot.voice_provider,
+                "managed_local_agent_stt_url": snapshot.stt_url,
                 "managed_local_agent_providers": snapshot.providers,
                 "error": format!(
                     "Please configure {} before starting the built-in Demo Server ({})",
@@ -1359,6 +1426,9 @@ fn write_env_map_file(path: &Path, map: &BTreeMap<String, String>) -> std::io::R
 }
 
 fn lookup_env_key(env_map: &BTreeMap<String, String>, name: &str) -> Option<String> {
+    if name.trim().is_empty() {
+        return None;
+    }
     env_map
         .get(name)
         .map(|s| s.trim().to_owned())
@@ -1373,10 +1443,10 @@ fn lookup_env_key(env_map: &BTreeMap<String, String>, name: &str) -> Option<Stri
 
 fn resolve_provider_key(
     env_map: &BTreeMap<String, String>,
-    meta: &ProviderPresetMeta,
+    spec: &ProviderPresetSpec,
 ) -> Option<String> {
-    lookup_env_key(env_map, meta.key_env).or_else(|| {
-        meta.fallback_key_envs
+    lookup_env_key(env_map, spec.key_env).or_else(|| {
+        spec.fallback_key_envs
             .iter()
             .find_map(|fb| lookup_env_key(env_map, fb))
     })
@@ -1388,16 +1458,16 @@ fn inspect_managed_agent_status(spec: Option<&ManagedAgentSpec>) -> ManagedAgent
         .map(read_env_map)
         .unwrap_or_default();
 
-    let active_meta = lookup_env_key(&env_map, "SKY_BRIDGE_PROVIDER")
+    let active_spec = lookup_env_key(&env_map, "SKY_BRIDGE_PROVIDER")
         .and_then(|raw| find_provider_preset(&raw))
-        .unwrap_or(&PROVIDER_PRESETS[0]);
+        .unwrap_or_else(|| provider_preset(ProviderId::DashScope));
 
-    let providers: Vec<ProviderPresetStatus> = PROVIDER_PRESETS
+    let providers: Vec<ProviderPresetStatus> = all_presets()
         .iter()
         .map(|p| {
             let key = resolve_provider_key(&env_map, p);
             ProviderPresetStatus {
-                id: p.id.to_owned(),
+                id: p.id.as_str().to_owned(),
                 name: p.name.to_owned(),
                 key_env: p.key_env.to_owned(),
                 key_required: p.key_required,
@@ -1405,52 +1475,131 @@ fn inspect_managed_agent_status(spec: Option<&ManagedAgentSpec>) -> ManagedAgent
                 key_hint: key.as_deref().map(mask_api_key),
                 key_help_url: p.key_help_url.map(str::to_owned),
                 voice_supported: p.voice_supported,
+                realtime_voice_supported: p.realtime_voice_supported,
+                stt_supported: p.stt_supported,
                 default_voice_model: p.default_voice_model.map(str::to_owned),
                 default_cua_model: p.default_cua_model.to_owned(),
                 default_base_url: p.default_base_url.to_owned(),
-                custom_base_url_supported: true,
+                custom_base_url_supported: p.custom_base_url_supported,
+                curated_cua_models: p.curated_cua_models.iter().map(|s| (*s).to_owned()).collect(),
             }
         })
         .collect();
 
-    let active_key = resolve_provider_key(&env_map, active_meta);
+    let active_key = resolve_provider_key(&env_map, active_spec);
     let key_configured = active_key.is_some();
-    let ready_to_start = !active_meta.key_required || key_configured;
+    let ready_to_start = !active_spec.key_required || key_configured;
 
     let cua_model = lookup_env_key(&env_map, "SKY_BRIDGE_CUA_MODEL")
         .or_else(|| {
-            if active_meta.id == "dashscope" {
+            if active_spec.id == ProviderId::DashScope {
                 lookup_env_key(&env_map, "CUA_MODEL")
             } else {
                 None
             }
         })
-        .unwrap_or_else(|| active_meta.default_cua_model.to_owned());
+        .unwrap_or_else(|| active_spec.default_cua_model.to_owned());
+
+    let voice_provider_id = lookup_env_key(&env_map, "SKY_BRIDGE_VOICE_PROVIDER")
+        .and_then(|raw| VoiceProviderId::from_str_loose(&raw))
+        .unwrap_or(VoiceProviderId::Auto);
+    let stt_url = lookup_env_key(&env_map, "SKY_BRIDGE_STT_URL");
 
     let raw_voice_override = lookup_env_key(&env_map, "SKY_BRIDGE_VOICE_MODEL").or_else(|| {
-        if active_meta.id == "dashscope" {
+        if active_spec.id == ProviderId::DashScope
+            || voice_provider_id == VoiceProviderId::DashScope
+        {
             lookup_env_key(&env_map, "OMNI_MODEL")
         } else {
             None
         }
     });
-    let voice_model = if !active_meta.voice_supported {
-        None
-    } else if let Some(ov) = raw_voice_override {
-        if matches!(
+    let override_disabled = raw_voice_override.as_deref().is_some_and(|ov| {
+        matches!(
             ov.to_ascii_lowercase().as_str(),
             "none" | "off" | "disabled" | "false"
-        ) {
-            None
-        } else {
-            Some(ov)
+        )
+    });
+
+    let (voice_model, voice_supported) = match voice_provider_id {
+        VoiceProviderId::None => (None, false),
+        VoiceProviderId::DashScope => {
+            let model = if override_disabled {
+                None
+            } else {
+                raw_voice_override.or_else(|| {
+                    provider_preset(ProviderId::DashScope)
+                        .default_voice_model
+                        .map(str::to_owned)
+                })
+            };
+            let supported = model.is_some();
+            (model, supported)
         }
-    } else {
-        active_meta.default_voice_model.map(str::to_owned)
+        VoiceProviderId::OpenAi => {
+            let model = if override_disabled {
+                None
+            } else {
+                raw_voice_override.or_else(|| {
+                    provider_preset(ProviderId::OpenAi)
+                        .default_voice_model
+                        .map(str::to_owned)
+                })
+            };
+            let supported = model.is_some();
+            (model, supported)
+        }
+        VoiceProviderId::Gemini => {
+            let model = if override_disabled {
+                None
+            } else {
+                raw_voice_override.or_else(|| {
+                    provider_preset(ProviderId::Gemini)
+                        .default_voice_model
+                        .map(str::to_owned)
+                })
+            };
+            let supported = model.is_some();
+            (model, supported)
+        }
+        VoiceProviderId::Stt => {
+            let model = if override_disabled {
+                None
+            } else {
+                raw_voice_override
+                    .or_else(|| active_spec.default_stt_model.map(str::to_owned))
+                    .or_else(|| Some("whisper-local".to_owned()))
+            };
+            let supported = model.is_some();
+            (model, supported)
+        }
+        VoiceProviderId::Auto => {
+            if override_disabled {
+                (None, false)
+            } else if active_spec.realtime_voice_supported {
+                let model = raw_voice_override
+                    .or_else(|| active_spec.default_voice_model.map(str::to_owned));
+                let supported = model.is_some();
+                (model, supported)
+            } else if active_spec.stt_supported && active_spec.default_voice_model.is_some() {
+                let model = raw_voice_override
+                    .or_else(|| active_spec.default_voice_model.map(str::to_owned));
+                let supported = model.is_some();
+                (model, supported)
+            } else if stt_url.is_some() {
+                let model = raw_voice_override
+                    .or_else(|| active_spec.default_stt_model.map(str::to_owned))
+                    .or_else(|| Some("whisper-local".to_owned()));
+                let supported = model.is_some();
+                (model, supported)
+            } else {
+                (None, false)
+            }
+        }
     };
 
     let base_url = lookup_env_key(&env_map, "SKY_BRIDGE_CUA_BASE_URL").or_else(|| {
-        if active_meta.id == "dashscope" {
+        if active_spec.id == ProviderId::DashScope {
             lookup_env_key(&env_map, "DASHSCOPE_HTTP_URL")
         } else {
             None
@@ -1458,15 +1607,17 @@ fn inspect_managed_agent_status(spec: Option<&ManagedAgentSpec>) -> ManagedAgent
     });
 
     ManagedAgentStatusSnapshot {
-        provider: active_meta.id.to_owned(),
-        key_env: active_meta.key_env.to_owned(),
+        provider: active_spec.id.as_str().to_owned(),
+        key_env: active_spec.key_env.to_owned(),
         key_configured,
         key_hint: active_key.as_deref().map(mask_api_key),
         ready_to_start,
         cua_model,
-        voice_model: voice_model.clone(),
+        voice_model,
         base_url,
-        voice_supported: active_meta.voice_supported && voice_model.is_some(),
+        voice_supported,
+        voice_provider: voice_provider_id.as_str().to_owned(),
+        stt_url,
         providers,
     }
 }
@@ -1515,8 +1666,49 @@ pub async fn spawn_admin_server(
 mod tests {
     use super::*;
 
+    fn empty_local_agent_req(action: &str) -> LocalAgentActionRequest {
+        LocalAgentActionRequest {
+            action: action.to_owned(),
+            provider: None,
+            api_key: None,
+            cua_model: None,
+            voice_model: None,
+            base_url: None,
+            voice_provider: None,
+            stt_url: None,
+            dashscope_api_key: None,
+        }
+    }
+
+    fn make_test_control_state(
+        tmp_dir: &Path,
+        managed_agent_spec: Option<ManagedAgentSpec>,
+    ) -> Arc<BridgeControlState> {
+        let config_path = tmp_dir.join("bridge_config.json");
+        let persisted = PersistedBridgeConfig::default();
+        let target = Arc::new(RwLock::new(DynamicUpstreamTarget {
+            mode: BridgeRoutingMode::Official,
+            upstream_url: persisted.upstream_url.clone(),
+        }));
+        Arc::new(BridgeControlState {
+            config_path,
+            persisted: Mutex::new(persisted),
+            target,
+            split_proxy: None,
+            route_lease: RouteLeaseClient::disabled(),
+            local_audio: LocalAudioPlayer::new(false, None),
+            app_support_dir: None,
+            skydive_app_override: None,
+            probe_client: reqwest::Client::builder().no_proxy().build().unwrap(),
+            managed_agent_spec,
+            managed_agent_child: Mutex::new(None),
+            trace_dir: tmp_dir.join("traces"),
+            admin_base_url: "http://127.0.0.1:8766".to_owned(),
+        })
+    }
+
     #[test]
-    fn multi_provider_demo_env_preserves_other_keys_and_allows_keyless_local() {
+    fn multi_provider_demo_env_preserves_other_keys_and_allows_keyless_local_and_fake() {
         let tmp_dir = std::env::temp_dir().join(format!(
             "skybridge_admin_env_test_{}",
             uuid::Uuid::new_v4().simple()
@@ -1530,37 +1722,27 @@ mod tests {
         };
 
         // 1. Legacy DashScope save_key path
-        let legacy_req = LocalAgentActionRequest {
-            action: "save_key".into(),
-            provider: None,
-            api_key: None,
-            cua_model: None,
-            voice_model: None,
-            base_url: None,
-            dashscope_api_key: Some("sk-dash-1234567890".into()),
-        };
+        let mut legacy_req = empty_local_agent_req("save_key");
+        legacy_req.dashscope_api_key = Some("sk-dash-1234567890".into());
         apply_local_agent_config_update(&env_path, &legacy_req).unwrap();
         let s1 = inspect_managed_agent_status(Some(&spec));
         assert_eq!(s1.provider, "dashscope");
         assert!(s1.key_configured);
         assert!(s1.ready_to_start);
-        assert_eq!(s1.providers.len(), 7);
+        assert_eq!(s1.voice_provider, "auto");
+        assert_eq!(s1.stt_url, None);
+        assert_eq!(s1.providers.len(), 8);
 
         // 2. Switch to OpenAI with its own key & model override -> DashScope key MUST be preserved!
-        let oai_req = LocalAgentActionRequest {
-            action: "save_config".into(),
-            provider: Some("openai".into()),
-            api_key: Some("sk-proj-abcdefgh1234".into()),
-            cua_model: Some("gpt-4o-mini".into()),
-            voice_model: None,
-            base_url: None,
-            dashscope_api_key: None,
-        };
+        let mut oai_req = empty_local_agent_req("save_config");
+        oai_req.provider = Some("openai".into());
+        oai_req.api_key = Some("sk-proj-abcdefgh1234".into());
+        oai_req.cua_model = Some("gpt-5.4-mini".into());
         apply_local_agent_config_update(&env_path, &oai_req).unwrap();
         let s2 = inspect_managed_agent_status(Some(&spec));
         assert_eq!(s2.provider, "openai");
-        assert_eq!(s2.cua_model, "gpt-4o-mini");
-        assert_eq!(s2.voice_model.as_deref(), Some("gpt-realtime"));
+        assert_eq!(s2.cua_model, "gpt-5.4-mini");
+        assert_eq!(s2.voice_model.as_deref(), Some("gpt-realtime-2.1"));
         assert!(s2.voice_supported);
         assert!(s2.key_configured);
         assert!(s2.ready_to_start);
@@ -1574,19 +1756,13 @@ mod tests {
         );
 
         // 3. Switch to keyless Local provider -> ready_to_start is true even with no key, and stale cua_model cleared!
-        let local_req = LocalAgentActionRequest {
-            action: "save_config".into(),
-            provider: Some("local".into()),
-            api_key: None,
-            cua_model: None,
-            voice_model: None,
-            base_url: Some("http://127.0.0.1:1234/v1/chat/completions".into()),
-            dashscope_api_key: None,
-        };
+        let mut local_req = empty_local_agent_req("save_config");
+        local_req.provider = Some("local".into());
+        local_req.base_url = Some("http://127.0.0.1:1234/v1/chat/completions".into());
         apply_local_agent_config_update(&env_path, &local_req).unwrap();
         let s3 = inspect_managed_agent_status(Some(&spec));
         assert_eq!(s3.provider, "local");
-        assert_eq!(s3.cua_model, "qwen3-vl:4b-instruct");
+        assert_eq!(s3.cua_model, "qwen3.5:9b");
         assert_eq!(s3.voice_model, None);
         assert!(!s3.voice_supported);
         assert!(
@@ -1601,6 +1777,428 @@ mod tests {
             s3.base_url.as_deref(),
             Some("http://127.0.0.1:1234/v1/chat/completions")
         );
+
+        // 4. Switch to keyless Fake provider -> ready_to_start is true with zero key!
+        let mut fake_req = empty_local_agent_req("save_config");
+        fake_req.provider = Some("fake".into());
+        apply_local_agent_config_update(&env_path, &fake_req).unwrap();
+        let s4 = inspect_managed_agent_status(Some(&spec));
+        assert_eq!(s4.provider, "fake");
+        assert_eq!(s4.cua_model, "demo");
+        assert_eq!(s4.voice_model, None);
+        assert!(!s4.voice_supported);
+        assert!(!s4.key_configured);
+        assert!(s4.ready_to_start);
+
+        // Verify all 8 single-source presets match sky-bridge-server-kit exactly
+        let server_kit_presets = all_presets();
+        assert_eq!(s4.providers.len(), server_kit_presets.len());
+        for (status_item, kit_spec) in s4.providers.iter().zip(server_kit_presets.iter()) {
+            assert_eq!(status_item.id, kit_spec.id.as_str());
+            assert_eq!(status_item.name, kit_spec.name);
+            assert_eq!(status_item.key_env, kit_spec.key_env);
+            assert_eq!(status_item.key_required, kit_spec.key_required);
+            assert_eq!(status_item.key_help_url.as_deref(), kit_spec.key_help_url);
+            assert_eq!(status_item.voice_supported, kit_spec.voice_supported);
+            assert_eq!(
+                status_item.realtime_voice_supported,
+                kit_spec.realtime_voice_supported
+            );
+            assert_eq!(status_item.stt_supported, kit_spec.stt_supported);
+            assert_eq!(
+                status_item.default_voice_model.as_deref(),
+                kit_spec.default_voice_model
+            );
+            assert_eq!(status_item.default_cua_model, kit_spec.default_cua_model);
+            assert_eq!(status_item.default_base_url, kit_spec.default_base_url);
+            assert_eq!(
+                status_item.custom_base_url_supported,
+                kit_spec.custom_base_url_supported
+            );
+            let expected_curated: Vec<String> = kit_spec
+                .curated_cua_models
+                .iter()
+                .map(|s| (*s).to_owned())
+                .collect();
+            assert_eq!(status_item.curated_cua_models, expected_curated);
+        }
+
+        let _ = fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[test]
+    fn voice_provider_and_stt_url_persist_and_reset_in_demo_env() {
+        let tmp_dir = std::env::temp_dir().join(format!(
+            "skybridge_voice_env_test_{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        let env_path = tmp_dir.join("demo.env");
+        let spec = ManagedAgentSpec {
+            binary_path: tmp_dir.join("fake-agent"),
+            env_file: Some(env_path.clone()),
+            trace_dir: tmp_dir.join("traces"),
+            log_path: tmp_dir.join("demo.log"),
+        };
+
+        // Pair Anthropic CUA with OpenAI Realtime voice + custom local STT URL
+        let mut req1 = empty_local_agent_req("save_config");
+        req1.provider = Some("anthropic".into());
+        req1.api_key = Some("sk-ant-test-1234567890".into());
+        req1.voice_provider = Some("openai".into());
+        req1.stt_url = Some("http://127.0.0.1:8178/v1/audio/transcriptions".into());
+        apply_local_agent_config_update(&env_path, &req1).unwrap();
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = fs::metadata(&env_path).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600, "demo.env must have 0600 permissions");
+        }
+
+        let env_map = read_env_map(&env_path);
+        assert_eq!(
+            env_map.get("SKY_BRIDGE_VOICE_PROVIDER").map(String::as_str),
+            Some("openai")
+        );
+        assert_eq!(
+            env_map.get("SKY_BRIDGE_STT_URL").map(String::as_str),
+            Some("http://127.0.0.1:8178/v1/audio/transcriptions")
+        );
+
+        let snap1 = inspect_managed_agent_status(Some(&spec));
+        assert_eq!(snap1.provider, "anthropic");
+        assert_eq!(snap1.voice_provider, "openai");
+        assert_eq!(
+            snap1.stt_url.as_deref(),
+            Some("http://127.0.0.1:8178/v1/audio/transcriptions")
+        );
+        assert!(snap1.voice_supported);
+        assert_eq!(snap1.voice_model.as_deref(), Some("gpt-realtime-2.1"));
+
+        // Switch CUA provider to OpenRouter -> voice_provider & stt_url remain preserved
+        let mut req2 = empty_local_agent_req("save_config");
+        req2.provider = Some("openrouter".into());
+        apply_local_agent_config_update(&env_path, &req2).unwrap();
+        let snap2 = inspect_managed_agent_status(Some(&spec));
+        assert_eq!(snap2.provider, "openrouter");
+        assert_eq!(snap2.voice_provider, "openai");
+        assert_eq!(
+            snap2.stt_url.as_deref(),
+            Some("http://127.0.0.1:8178/v1/audio/transcriptions")
+        );
+
+        // Explicit "none" disables voice
+        let mut req_none = empty_local_agent_req("save_config");
+        req_none.voice_provider = Some("none".into());
+        apply_local_agent_config_update(&env_path, &req_none).unwrap();
+        let snap_none = inspect_managed_agent_status(Some(&spec));
+        assert_eq!(snap_none.voice_provider, "none");
+        assert!(!snap_none.voice_supported);
+        assert_eq!(snap_none.voice_model, None);
+
+        // Empty string resets voice_provider to "auto" and clears stt_url
+        let mut req_reset = empty_local_agent_req("save_config");
+        req_reset.voice_provider = Some(String::new());
+        req_reset.stt_url = Some(String::new());
+        apply_local_agent_config_update(&env_path, &req_reset).unwrap();
+        let env_after_reset = read_env_map(&env_path);
+        assert!(!env_after_reset.contains_key("SKY_BRIDGE_VOICE_PROVIDER"));
+        assert!(!env_after_reset.contains_key("SKY_BRIDGE_STT_URL"));
+        let snap_reset = inspect_managed_agent_status(Some(&spec));
+        assert_eq!(snap_reset.voice_provider, "auto");
+        assert_eq!(snap_reset.stt_url, None);
+        assert!(!snap_reset.voice_supported);
+
+        // Invalid voice_provider and invalid stt_url are rejected cleanly
+        let mut bad_vp = empty_local_agent_req("save_config");
+        bad_vp.voice_provider = Some("invalid_voice_backend".into());
+        let err_vp = apply_local_agent_config_update(&env_path, &bad_vp).unwrap_err();
+        assert_eq!(err_vp.0, StatusCode::BAD_REQUEST);
+
+        let mut bad_stt = empty_local_agent_req("save_config");
+        bad_stt.stt_url = Some("ftp://127.0.0.1:8178/transcribe".into());
+        let err_stt = apply_local_agent_config_update(&env_path, &bad_stt).unwrap_err();
+        assert_eq!(err_stt.0, StatusCode::BAD_REQUEST);
+
+        let _ = fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[tokio::test]
+    async fn admin_models_endpoint_discovers_curated_local_and_rejects_invalid_providers() {
+        let tmp_dir = std::env::temp_dir().join(format!(
+            "skybridge_models_api_test_{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        let env_path = tmp_dir.join("demo.env");
+        let spec = ManagedAgentSpec {
+            binary_path: tmp_dir.join("fake-agent"),
+            env_file: Some(env_path.clone()),
+            trace_dir: tmp_dir.join("traces"),
+            log_path: tmp_dir.join("demo.log"),
+        };
+        let state = make_test_control_state(&tmp_dir, Some(spec));
+        let admin_addr = spawn_admin_server("127.0.0.1:0".parse().unwrap(), state)
+            .await
+            .unwrap();
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+
+        // 1. Curated providers (dashscope, openai, gemini, anthropic, deepseek, fake) + loose alias ("claude")
+        for (query_provider, expected_canonical) in [
+            ("dashscope", "dashscope"),
+            ("openai", "openai"),
+            ("gemini", "gemini"),
+            ("anthropic", "anthropic"),
+            ("claude", "anthropic"),
+            ("deepseek", "deepseek"),
+            ("fake", "fake"),
+        ] {
+            let resp = client
+                .get(format!(
+                    "http://{admin_addr}/admin/v1/models?provider={query_provider}"
+                ))
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(resp.status(), StatusCode::OK);
+            let body: Value = resp.json().await.unwrap();
+            assert_eq!(body["ok"], true);
+            assert_eq!(body["provider"], expected_canonical);
+            let models = body["models"].as_array().expect("models array");
+            assert!(!models.is_empty(), "expected curated models for {query_provider}");
+            assert_eq!(models[0]["supports_vision"], true);
+            assert_eq!(models[0]["recommended"], true);
+            assert!(models[0]["id"].as_str().is_some_and(|s| !s.is_empty()));
+            assert!(models[0]["name"].as_str().is_some_and(|s| !s.is_empty()));
+        }
+
+        // 2. Live mock Ollama server for `?provider=local&base_url=...`
+        let mock_ollama = Router::new().route(
+            "/api/tags",
+            get(|| async {
+                Json(json!({
+                    "models": [
+                        { "name": "qwen3.5:9b" },
+                        { "name": "qwen3-vl:8b" }
+                    ]
+                }))
+            }),
+        );
+        let ollama_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let ollama_addr = ollama_listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let _ = axum::serve(ollama_listener, mock_ollama).await;
+        });
+
+        let local_resp = client
+            .get(format!(
+                "http://{admin_addr}/admin/v1/models?provider=local&base_url=http://{ollama_addr}/v1/chat/completions"
+            ))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(local_resp.status(), StatusCode::OK);
+        let local_body: Value = local_resp.json().await.unwrap();
+        assert_eq!(local_body["ok"], true);
+        assert_eq!(local_body["provider"], "local");
+        let local_models = local_body["models"].as_array().unwrap();
+        assert_eq!(local_models.len(), 2);
+        let local_ids: Vec<&str> = local_models
+            .iter()
+            .filter_map(|m| m["id"].as_str())
+            .collect();
+        assert!(local_ids.contains(&"qwen3.5:9b"));
+        assert!(local_ids.contains(&"qwen3-vl:8b"));
+        assert!(local_models.iter().all(|m| m["recommended"] == true));
+
+        // 2b. Saved SKY_BRIDGE_CUA_BASE_URL in demo.env is used when `?base_url` is omitted for active `local` provider
+        let mut save_local = empty_local_agent_req("save_config");
+        save_local.provider = Some("local".into());
+        save_local.base_url = Some(format!("http://{ollama_addr}/v1/chat/completions"));
+        apply_local_agent_config_update(&env_path, &save_local).unwrap();
+        let saved_local_resp: Value = client
+            .get(format!("http://{admin_addr}/admin/v1/models?provider=local"))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(saved_local_resp["ok"], true);
+        assert_eq!(saved_local_resp["provider"], "local");
+        assert_eq!(saved_local_resp["models"].as_array().unwrap().len(), 2);
+
+        // 3. Invalid / missing / empty provider returns 400 BAD_REQUEST
+        for bad_url in [
+            format!("http://{admin_addr}/admin/v1/models"),
+            format!("http://{admin_addr}/admin/v1/models?provider="),
+            format!("http://{admin_addr}/admin/v1/models?provider=does_not_exist"),
+        ] {
+            let resp = client.get(&bad_url).send().await.unwrap();
+            assert_eq!(resp.status(), StatusCode::BAD_REQUEST, "url={bad_url}");
+            let body: Value = resp.json().await.unwrap();
+            assert_eq!(body["ok"], false);
+            assert!(body["error"].as_str().is_some_and(|s| !s.is_empty()));
+        }
+
+        let _ = fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[tokio::test]
+    async fn admin_local_agent_starts_keyless_fake_and_local_and_exposes_status_fields() {
+        let tmp_dir = std::env::temp_dir().join(format!(
+            "skybridge_keyless_start_test_{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        fs::create_dir_all(&tmp_dir).unwrap();
+        let env_path = tmp_dir.join("demo.env");
+        let args_log = tmp_dir.join("spawn_args.txt");
+        let stub_bin = tmp_dir.join("stub-demo-agent.sh");
+        fs::write(
+            &stub_bin,
+            format!(
+                "#!/bin/sh\nprintf '%s\\n' \"$*\" > \"{}.tmp\"\nmv \"{}.tmp\" \"{}\"\nsleep 30\n",
+                args_log.display(),
+                args_log.display(),
+                args_log.display(),
+            ),
+        )
+        .unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&stub_bin, fs::Permissions::from_mode(0o755)).unwrap();
+        }
+
+        let spec = ManagedAgentSpec {
+            binary_path: stub_bin,
+            env_file: Some(env_path.clone()),
+            trace_dir: tmp_dir.join("traces"),
+            log_path: tmp_dir.join("demo.log"),
+        };
+        let state = make_test_control_state(&tmp_dir, Some(spec));
+        let admin_addr = spawn_admin_server("127.0.0.1:0".parse().unwrap(), Arc::clone(&state))
+            .await
+            .unwrap();
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+
+        // 1. Start keyless `fake` provider directly with zero API key + voice_provider + stt_url
+        let start_fake: Value = client
+            .post(format!("http://{admin_addr}/admin/v1/local-agent"))
+            .json(&json!({
+                "action": "start",
+                "provider": "fake",
+                "voice_provider": "stt",
+                "stt_url": "http://127.0.0.1:8178/v1/audio/transcriptions"
+            }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(start_fake["ok"], true);
+        assert_eq!(start_fake["managed_local_agent_running"], true);
+        assert_eq!(start_fake["managed_local_agent_provider"], "fake");
+        assert_eq!(start_fake["managed_local_agent_ready_to_start"], true);
+        assert_eq!(start_fake["managed_local_agent_key_configured"], false);
+        assert_eq!(start_fake["managed_local_agent_voice_provider"], "stt");
+        assert_eq!(
+            start_fake["managed_local_agent_stt_url"],
+            "http://127.0.0.1:8178/v1/audio/transcriptions"
+        );
+        assert_eq!(start_fake["managed_local_agent_providers"].as_array().unwrap().len(), 8);
+
+        let mut fake_args = String::new();
+        for _ in 0..40 {
+            if let Ok(s) = fs::read_to_string(&args_log) {
+                if s.contains("--provider fake") {
+                    fake_args = s;
+                    break;
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        assert!(
+            fake_args.contains("--provider fake"),
+            "expected --provider fake in spawned args, got: {fake_args}"
+        );
+
+        // 2. Verify GET /admin/v1/status mirrors all additive fields + backward-compatible fields
+        let status: Value = client
+            .get(format!("http://{admin_addr}/admin/v1/status"))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(status["ok"], true);
+        assert_eq!(status["managed_local_agent_running"], true);
+        assert_eq!(status["managed_local_agent_provider"], "fake");
+        assert_eq!(status["managed_local_agent_ready_to_start"], true);
+        assert_eq!(status["managed_local_agent_voice_provider"], "stt");
+        assert_eq!(
+            status["managed_local_agent_stt_url"],
+            "http://127.0.0.1:8178/v1/audio/transcriptions"
+        );
+        let providers = status["managed_local_agent_providers"].as_array().unwrap();
+        assert_eq!(providers.len(), 8);
+        let fake_entry = providers.iter().find(|p| p["id"] == "fake").unwrap();
+        assert_eq!(fake_entry["key_required"], false);
+        assert_eq!(fake_entry["realtime_voice_supported"], false);
+        assert_eq!(fake_entry["stt_supported"], false);
+        assert_eq!(fake_entry["curated_cua_models"], json!(["demo"]));
+
+        // 3. Hot-switch to keyless `local` via `start` (restarts child cleanly with zero API key)
+        let _ = fs::remove_file(&args_log);
+        let start_local: Value = client
+            .post(format!("http://{admin_addr}/admin/v1/local-agent"))
+            .json(&json!({
+                "action": "start",
+                "provider": "local",
+                "voice_provider": "",
+                "stt_url": ""
+            }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(start_local["ok"], true);
+        assert_eq!(start_local["managed_local_agent_running"], true);
+        assert_eq!(start_local["managed_local_agent_provider"], "local");
+        assert_eq!(start_local["managed_local_agent_ready_to_start"], true);
+        assert_eq!(start_local["managed_local_agent_voice_provider"], "auto");
+        assert!(start_local["managed_local_agent_stt_url"].is_null());
+
+        let mut local_args = String::new();
+        for _ in 0..40 {
+            if let Ok(s) = fs::read_to_string(&args_log) {
+                if s.contains("--provider local") {
+                    local_args = s;
+                    break;
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        assert!(
+            local_args.contains("--provider local"),
+            "expected --provider local in spawned args, got: {local_args}"
+        );
+
+        // 4. Clean stop
+        let stop_resp: Value = client
+            .post(format!("http://{admin_addr}/admin/v1/local-agent"))
+            .json(&json!({ "action": "stop" }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(stop_resp["ok"], true);
+        assert_eq!(stop_resp["managed_local_agent_running"], false);
 
         let _ = fs::remove_dir_all(&tmp_dir);
     }

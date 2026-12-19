@@ -1,288 +1,135 @@
-//! Modular multi-provider registry for the built-in SkyBridge Demo Server.
+//! Single-source-of-truth provider catalog wrapper built directly on `sky_bridge_server_kit::providers`.
 //!
-//! Supports DashScope (default, backward compatible), OpenAI Realtime+Vision,
-//! Google Gemini Live+Vision, OpenRouter, Anthropic Claude, DeepSeek Direct,
-//! and keyless Local/OpenAI-compatible servers (Ollama, LM Studio, vLLM).
+//! Eliminates duplicated provider metadata while adding Demo Server wire-routing helpers for:
+//! - Native OpenAI Responses API (`/v1/responses`) with custom-base-URL fallback to `OpenAiCompat`
+//! - Native Google Gemini Streaming API (`:streamGenerateContent?alt=sse`) with fallback to `OpenAiCompat`
+//! - Independent voice provider pairing (`SKY_BRIDGE_VOICE_PROVIDER`, `SKY_BRIDGE_STT_URL`)
+//! - Zero-key offline `ProviderId::Fake` (`fake:demo`)
 
 use serde::{Deserialize, Serialize};
-use std::fmt;
 
-pub const DEFAULT_DASHSCOPE_HTTP_URL: &str =
-    "https://dashscope.aliyuncs.com/compatible-mode/v1/chat/completions";
-pub const DEFAULT_DASHSCOPE_REALTIME_WS_URL: &str =
-    "wss://dashscope.aliyuncs.com/api-ws/v1/realtime";
-pub const DEFAULT_OPENAI_HTTP_URL: &str = "https://api.openai.com/v1/chat/completions";
-pub const DEFAULT_OPENAI_REALTIME_WS_URL: &str = "wss://api.openai.com/v1/realtime";
-pub const DEFAULT_GEMINI_HTTP_URL: &str =
-    "https://generativelanguage.googleapis.com/v1beta/openai/chat/completions";
-pub const DEFAULT_GEMINI_LIVE_WS_URL: &str =
-    "wss://generativelanguage.googleapis.com/ws/google.ai.generativelanguage.v1beta.GenerativeService.BidiGenerateContent";
-pub const DEFAULT_OPENROUTER_HTTP_URL: &str = "https://openrouter.ai/api/v1/chat/completions";
-pub const DEFAULT_ANTHROPIC_HTTP_URL: &str = "https://api.anthropic.com/v1/messages";
-pub const DEFAULT_DEEPSEEK_HTTP_URL: &str = "https://api.deepseek.com/chat/completions";
-pub const DEFAULT_LOCAL_HTTP_URL: &str = "http://127.0.0.1:11434/v1/chat/completions";
+pub use sky_bridge_server_kit::providers::{
+    all_presets, preset, resolve_coordinate_space, CoordinateSpace, CuaWireProtocol, ProviderId,
+    ProviderPresetSpec, ResolvedCoordSpace, VoiceLaneMode, VoiceProtocol, VoiceProviderId,
+    DEFAULT_ANTHROPIC_HTTP_URL, DEFAULT_DASHSCOPE_HTTP_URL, DEFAULT_DASHSCOPE_REALTIME_WS_URL,
+    DEFAULT_DEEPSEEK_HTTP_URL, DEFAULT_FAKE_HTTP_URL, DEFAULT_GEMINI_HTTP_URL,
+    DEFAULT_GEMINI_LIVE_WS_URL, DEFAULT_LOCAL_HTTP_URL, DEFAULT_OPENAI_HTTP_URL,
+    DEFAULT_OPENAI_REALTIME_WS_URL, DEFAULT_OPENROUTER_HTTP_URL,
+};
 
-/// Supported Demo Server provider presets.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub const DEFAULT_OPENAI_RESPONSES_URL: &str = "https://api.openai.com/v1/responses";
+pub const DEFAULT_GEMINI_NATIVE_BASE_URL: &str =
+    "https://generativelanguage.googleapis.com/v1beta";
+pub const DEFAULT_DEEPSEEK_ASR_URL: &str = "https://api.deepseek.com/tools/asr";
+pub const DEFAULT_OPENAI_TRANSCRIPTIONS_URL: &str =
+    "https://api.openai.com/v1/audio/transcriptions";
+pub const DEFAULT_DEEPSEEK_STT_MODEL: &str = "deepseek:asr";
+pub const DEFAULT_OPENAI_STT_MODEL: &str = "gpt-4o-mini-transcribe";
+pub const DEFAULT_GEMINI_STT_MODEL: &str = "gemini-3.5-flash-lite";
+pub const DEFAULT_WHISPER_LOCAL_MODEL: &str = "whisper-local";
+
+/// Concrete Speech-to-Text backend selected when `VoiceProtocol::Stt` is active.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
-pub enum ProviderId {
-    #[default]
-    Dashscope,
-    Openai,
-    Gemini,
-    Openrouter,
-    Anthropic,
-    Deepseek,
-    Local,
+pub enum SttBackendKind {
+    /// `POST https://api.deepseek.com/tools/asr` multipart audio using `DEEPSEEK_API_KEY`.
+    DeepSeekAsr,
+    /// `POST .../audio/transcriptions` multipart `file` + `model` (OpenAI or loopback `whisper-local`).
+    OpenAiMultipart,
+    /// `POST .../models/{model}:generateContent` with inline `audio/wav` base64.
+    GeminiInlineWav,
 }
 
-impl ProviderId {
-    pub const ALL: [Self; 7] = [
-        Self::Dashscope,
-        Self::Openai,
-        Self::Gemini,
-        Self::Openrouter,
-        Self::Anthropic,
-        Self::Deepseek,
-        Self::Local,
-    ];
-
-    pub fn as_str(self) -> &'static str {
+impl SttBackendKind {
+    pub const fn as_str(self) -> &'static str {
         match self {
-            Self::Dashscope => "dashscope",
-            Self::Openai => "openai",
-            Self::Gemini => "gemini",
-            Self::Openrouter => "openrouter",
-            Self::Anthropic => "anthropic",
-            Self::Deepseek => "deepseek",
-            Self::Local => "local",
-        }
-    }
-
-    pub fn parse_str(raw: &str) -> Option<Self> {
-        match raw.trim().to_ascii_lowercase().as_str() {
-            "dashscope" | "bailian" | "qwen" | "qwen-omni" => Some(Self::Dashscope),
-            "openai" | "openai-realtime" => Some(Self::Openai),
-            "gemini" | "google" | "gemini-live" => Some(Self::Gemini),
-            "openrouter" => Some(Self::Openrouter),
-            "anthropic" | "claude" => Some(Self::Anthropic),
-            "deepseek" => Some(Self::Deepseek),
-            "local" | "ollama" | "lmstudio" | "vllm" | "openai-compatible" | "custom" => {
-                Some(Self::Local)
-            }
-            _ => None,
-        }
-    }
-
-    pub fn display_name(self) -> &'static str {
-        match self {
-            Self::Dashscope => "DashScope (Qwen Omni + DeepSeek)",
-            Self::Openai => "OpenAI (Realtime + Vision)",
-            Self::Gemini => "Google Gemini (Live + Vision)",
-            Self::Openrouter => "OpenRouter (Claude / Gemini / Qwen / GPT)",
-            Self::Anthropic => "Anthropic Claude",
-            Self::Deepseek => "DeepSeek Direct",
-            Self::Local => "Local / OpenAI-Compatible (Ollama, LM Studio, vLLM)",
-        }
-    }
-
-    pub fn key_env(self) -> &'static str {
-        match self {
-            Self::Dashscope => "DASHSCOPE_API_KEY",
-            Self::Openai => "OPENAI_API_KEY",
-            Self::Gemini => "GEMINI_API_KEY",
-            Self::Openrouter => "OPENROUTER_API_KEY",
-            Self::Anthropic => "ANTHROPIC_API_KEY",
-            Self::Deepseek => "DEEPSEEK_API_KEY",
-            Self::Local => "OPENAI_COMPATIBLE_API_KEY",
-        }
-    }
-
-    /// Secondary fallback environment variables accepted for convenience.
-    pub fn fallback_key_envs(self) -> &'static [&'static str] {
-        match self {
-            Self::Gemini => &["GOOGLE_API_KEY"],
-            Self::Anthropic => &["CLAUDE_API_KEY"],
-            Self::Local => &["OLLAMA_API_KEY"],
-            _ => &[],
-        }
-    }
-
-    pub fn key_required(self) -> bool {
-        !matches!(self, Self::Local)
-    }
-
-    pub fn key_help_url(self) -> Option<&'static str> {
-        match self {
-            Self::Dashscope => Some("https://bailian.console.aliyun.com/?apiKey=1"),
-            Self::Openai => Some("https://platform.openai.com/api-keys"),
-            Self::Gemini => Some("https://aistudio.google.com/apikey"),
-            Self::Openrouter => Some("https://openrouter.ai/keys"),
-            Self::Anthropic => Some("https://console.anthropic.com/settings/keys"),
-            Self::Deepseek => Some("https://platform.deepseek.com/api_keys"),
-            Self::Local => None,
-        }
-    }
-
-    pub fn voice_supported(self) -> bool {
-        matches!(self, Self::Dashscope | Self::Openai | Self::Gemini)
-    }
-
-    pub fn default_voice_protocol(self) -> VoiceProtocol {
-        match self {
-            Self::Dashscope => VoiceProtocol::DashScopeRealtime,
-            Self::Openai => VoiceProtocol::OpenAiRealtime,
-            Self::Gemini => VoiceProtocol::GeminiLive,
-            Self::Openrouter | Self::Anthropic | Self::Deepseek | Self::Local => {
-                VoiceProtocol::None
-            }
-        }
-    }
-
-    pub fn default_voice_model(self) -> Option<&'static str> {
-        match self {
-            Self::Dashscope => Some("qwen3.8-omni-flash-realtime"),
-            Self::Openai => Some("gpt-realtime"),
-            Self::Gemini => Some("gemini-2.5-flash-native-audio-preview"),
-            Self::Openrouter | Self::Anthropic | Self::Deepseek | Self::Local => None,
-        }
-    }
-
-    pub fn default_voice_ws_url(self) -> Option<&'static str> {
-        match self {
-            Self::Dashscope => Some(DEFAULT_DASHSCOPE_REALTIME_WS_URL),
-            Self::Openai => Some(DEFAULT_OPENAI_REALTIME_WS_URL),
-            Self::Gemini => Some(DEFAULT_GEMINI_LIVE_WS_URL),
-            Self::Openrouter | Self::Anthropic | Self::Deepseek | Self::Local => None,
-        }
-    }
-
-    pub fn default_cua_model(self) -> &'static str {
-        match self {
-            Self::Dashscope => "deepseek-v4.1-flash-1214",
-            Self::Openai => "gpt-4o",
-            Self::Gemini => "gemini-2.5-flash",
-            Self::Openrouter => "anthropic/claude-sonnet-4",
-            Self::Anthropic => "claude-sonnet-4-20250514",
-            Self::Deepseek => "deepseek-flash",
-            Self::Local => "qwen3-vl:4b-instruct",
-        }
-    }
-
-    pub fn default_cua_http_url(self) -> &'static str {
-        match self {
-            Self::Dashscope => DEFAULT_DASHSCOPE_HTTP_URL,
-            Self::Openai => DEFAULT_OPENAI_HTTP_URL,
-            Self::Gemini => DEFAULT_GEMINI_HTTP_URL,
-            Self::Openrouter => DEFAULT_OPENROUTER_HTTP_URL,
-            Self::Anthropic => DEFAULT_ANTHROPIC_HTTP_URL,
-            Self::Deepseek => DEFAULT_DEEPSEEK_HTTP_URL,
-            Self::Local => DEFAULT_LOCAL_HTTP_URL,
-        }
-    }
-
-    pub fn cua_wire_protocol(self) -> CuaWireProtocol {
-        match self {
-            Self::Anthropic => CuaWireProtocol::AnthropicMessages,
-            _ => CuaWireProtocol::OpenAiCompat,
+            Self::DeepSeekAsr => "deepseek_asr",
+            Self::OpenAiMultipart => "openai_multipart",
+            Self::GeminiInlineWav => "gemini_inline_wav",
         }
     }
 }
 
-impl fmt::Display for ProviderId {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(self.as_str())
+fn extract_host_lower(url: &str) -> String {
+    let trimmed = url.trim();
+    let after_scheme = trimmed
+        .split_once("://")
+        .map(|(_, rest)| rest)
+        .unwrap_or(trimmed);
+    let authority = after_scheme.split(['/', '?', '#']).next().unwrap_or("");
+    let host_only = authority
+        .rsplit('@')
+        .next()
+        .unwrap_or(authority)
+        .split(':')
+        .next()
+        .unwrap_or("");
+    host_only.to_ascii_lowercase()
+}
+
+/// Returns `true` when `ProviderId::OpenAi` should use the native OpenAI Responses API
+/// (`/v1/responses`) instead of falling back to `OpenAiCompat` (`/v1/chat/completions`).
+pub fn should_use_openai_responses(endpoint_url: &str) -> bool {
+    let trimmed = endpoint_url.trim();
+    if trimmed.is_empty() || trimmed == DEFAULT_OPENAI_HTTP_URL {
+        return true;
     }
+    let host = extract_host_lower(trimmed);
+    if host == "api.openai.com" {
+        return true;
+    }
+    let path_only = trimmed.split(['?', '#']).next().unwrap_or(trimmed);
+    path_only.trim_end_matches('/').ends_with("/responses")
 }
 
-/// Wire protocol used for live bidirectional voice+vision streaming.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum VoiceProtocol {
-    #[default]
-    DashScopeRealtime,
-    OpenAiRealtime,
-    GeminiLive,
-    None,
+/// Normalize the OpenAI Responses API endpoint URL for official `api.openai.com` or explicit
+/// `/responses` overrides.
+pub fn normalize_openai_responses_url(endpoint_url: &str) -> String {
+    let trimmed = endpoint_url.trim();
+    if trimmed.is_empty() || trimmed == DEFAULT_OPENAI_HTTP_URL {
+        return DEFAULT_OPENAI_RESPONSES_URL.to_owned();
+    }
+    let host = extract_host_lower(trimmed);
+    if host == "api.openai.com" && trimmed.ends_with("/chat/completions") {
+        return DEFAULT_OPENAI_RESPONSES_URL.to_owned();
+    }
+    trimmed.to_owned()
 }
 
-impl VoiceProtocol {
-    pub fn as_str(self) -> &'static str {
-        match self {
-            Self::DashScopeRealtime => "dashscope_realtime",
-            Self::OpenAiRealtime => "openai_realtime",
-            Self::GeminiLive => "gemini_live",
-            Self::None => "none",
+/// Returns `true` when `ProviderId::Gemini` should use the native Gemini Streaming API
+/// (`:streamGenerateContent?alt=sse`) instead of falling back to `OpenAiCompat`.
+pub fn should_use_gemini_native(endpoint_url: &str) -> bool {
+    let trimmed = endpoint_url.trim();
+    if trimmed.is_empty() || trimmed == DEFAULT_GEMINI_HTTP_URL {
+        return true;
+    }
+    let host = extract_host_lower(trimmed);
+    if host == "generativelanguage.googleapis.com" {
+        return true;
+    }
+    trimmed.contains(":streamGenerateContent")
+}
+
+/// Construct the native Gemini streaming endpoint URL (`...:streamGenerateContent?alt=sse`).
+pub fn build_gemini_native_stream_url(endpoint_url: &str, model: &str) -> String {
+    let trimmed = endpoint_url.trim();
+    if trimmed.contains(":streamGenerateContent") {
+        if trimmed.contains("alt=sse") {
+            return trimmed.to_owned();
         }
+        let sep = if trimmed.contains('?') { '&' } else { '?' };
+        return format!("{trimmed}{sep}alt=sse");
     }
-}
-
-/// Wire protocol used for CUA vision-to-`og` streaming turns.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum CuaWireProtocol {
-    #[default]
-    OpenAiCompat,
-    AnthropicMessages,
-}
-
-/// User-configurable coordinate space setting (`SKY_BRIDGE_COORDINATE_SPACE`).
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum CoordinateSpace {
-    #[default]
-    Auto,
-    Pixels,
-    Norm1000,
-}
-
-impl CoordinateSpace {
-    pub fn parse_str(raw: &str) -> Option<Self> {
-        match raw.trim().to_ascii_lowercase().as_str() {
-            "" | "auto" => Some(Self::Auto),
-            "pixels" | "pixel" | "px" | "1:1" => Some(Self::Pixels),
-            "norm1000" | "1000" | "normalized" => Some(Self::Norm1000),
-            _ => None,
-        }
-    }
-
-    pub fn as_str(self) -> &'static str {
-        match self {
-            Self::Auto => "auto",
-            Self::Pixels => "pixels",
-            Self::Norm1000 => "norm1000",
-        }
-    }
-
-    /// Resolve the effective coordinate space for `(provider, model)`.
-    pub fn resolve(self, provider: ProviderId, model: &str) -> ResolvedCoordSpace {
-        match self {
-            Self::Pixels => ResolvedCoordSpace::Pixels,
-            Self::Norm1000 => ResolvedCoordSpace::Norm1000,
-            Self::Auto => {
-                let lower = model.trim().to_ascii_lowercase();
-                if matches!(provider, ProviderId::Gemini | ProviderId::Deepseek) {
-                    return ResolvedCoordSpace::Norm1000;
-                }
-                if lower.contains("gemini")
-                    || lower.contains("qwen3-vl")
-                    || lower.contains("qwen3.5")
-                    || lower.contains("holo-3")
-                {
-                    return ResolvedCoordSpace::Norm1000;
-                }
-                ResolvedCoordSpace::Pixels
-            }
-        }
-    }
-}
-
-/// Concrete coordinate space enforced during prompt generation and `og` rescaling.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub enum ResolvedCoordSpace {
-    #[default]
-    Pixels,
-    Norm1000,
+    let clean_model = model.trim().trim_start_matches("models/");
+    let base = if trimmed.is_empty()
+        || trimmed == DEFAULT_GEMINI_HTTP_URL
+        || extract_host_lower(trimmed) == "generativelanguage.googleapis.com"
+    {
+        DEFAULT_GEMINI_NATIVE_BASE_URL
+    } else {
+        trimmed.trim_end_matches('/')
+    };
+    format!("{base}/models/{clean_model}:streamGenerateContent?alt=sse")
 }
 
 #[cfg(test)]
@@ -290,55 +137,81 @@ mod tests {
     use super::*;
 
     #[test]
-    fn provider_id_parses_canonical_and_aliases() {
-        assert_eq!(ProviderId::parse_str("dashscope"), Some(ProviderId::Dashscope));
-        assert_eq!(ProviderId::parse_str("openai"), Some(ProviderId::Openai));
+    fn reexports_server_kit_catalog_including_fake_and_voice_provider() {
+        assert_eq!(all_presets().len(), 8);
+        assert_eq!(ProviderId::parse_str("dashscope"), Some(ProviderId::DashScope));
+        assert_eq!(ProviderId::parse_str("openai"), Some(ProviderId::OpenAi));
         assert_eq!(ProviderId::parse_str("google"), Some(ProviderId::Gemini));
         assert_eq!(ProviderId::parse_str("claude"), Some(ProviderId::Anthropic));
-        assert_eq!(ProviderId::parse_str("openrouter"), Some(ProviderId::Openrouter));
-        assert_eq!(ProviderId::parse_str("deepseek"), Some(ProviderId::Deepseek));
+        assert_eq!(ProviderId::parse_str("openrouter"), Some(ProviderId::OpenRouter));
+        assert_eq!(ProviderId::parse_str("deepseek"), Some(ProviderId::DeepSeek));
         assert_eq!(ProviderId::parse_str("ollama"), Some(ProviderId::Local));
-        assert_eq!(ProviderId::parse_str("lmstudio"), Some(ProviderId::Local));
+        assert_eq!(ProviderId::parse_str("fake"), Some(ProviderId::Fake));
+        assert_eq!(ProviderId::parse_str("demo"), Some(ProviderId::Fake));
         assert_eq!(ProviderId::parse_str("unknown-vendor"), None);
+
+        assert_eq!(VoiceProviderId::from_str_loose("auto"), Some(VoiceProviderId::Auto));
+        assert_eq!(VoiceProviderId::from_str_loose("openai"), Some(VoiceProviderId::OpenAi));
+        assert_eq!(VoiceProviderId::from_str_loose("gemini"), Some(VoiceProviderId::Gemini));
+        assert_eq!(VoiceProviderId::from_str_loose("stt"), Some(VoiceProviderId::Stt));
+        assert_eq!(VoiceProviderId::from_str_loose("none"), Some(VoiceProviderId::None));
+
+        let fake = preset(ProviderId::Fake);
+        assert!(!fake.key_required);
+        assert_eq!(fake.default_cua_model, "demo");
     }
 
     #[test]
-    fn coordinate_space_auto_resolution_matches_vendor_and_model_conventions() {
+    fn coordinate_space_resolution_matches_server_kit() {
         assert_eq!(
-            CoordinateSpace::Auto.resolve(ProviderId::Dashscope, "deepseek-v4.1-flash-1214"),
+            CoordinateSpace::Auto.resolve(ProviderId::DashScope, "deepseek-v4.1-flash-1214"),
             ResolvedCoordSpace::Pixels
         );
         assert_eq!(
-            CoordinateSpace::Auto.resolve(ProviderId::Openai, "gpt-4o"),
+            CoordinateSpace::Auto.resolve(ProviderId::OpenAi, "gpt-6-luna"),
             ResolvedCoordSpace::Pixels
         );
         assert_eq!(
-            CoordinateSpace::Auto.resolve(ProviderId::Anthropic, "claude-sonnet-4-20250514"),
-            ResolvedCoordSpace::Pixels
-        );
-        assert_eq!(
-            CoordinateSpace::Auto.resolve(ProviderId::Gemini, "gemini-2.5-flash"),
+            CoordinateSpace::Auto.resolve(ProviderId::Gemini, "gemini-3.5-flash-lite"),
             ResolvedCoordSpace::Norm1000
         );
         assert_eq!(
-            CoordinateSpace::Auto.resolve(ProviderId::Deepseek, "deepseek-flash"),
+            CoordinateSpace::Auto.resolve(ProviderId::DeepSeek, "deepseek-flash"),
             ResolvedCoordSpace::Norm1000
         );
         assert_eq!(
-            CoordinateSpace::Auto.resolve(ProviderId::Openrouter, "google/gemini-2.5-flash"),
+            CoordinateSpace::Auto.resolve(ProviderId::Local, "qwen3.5:9b"),
             ResolvedCoordSpace::Norm1000
         );
         assert_eq!(
-            CoordinateSpace::Auto.resolve(ProviderId::Openrouter, "anthropic/claude-sonnet-4"),
-            ResolvedCoordSpace::Pixels
+            resolve_coordinate_space(CoordinateSpace::Pixels, ProviderId::Gemini, "gemini-3.5-flash-lite"),
+            CoordinateSpace::Pixels
         );
+    }
+
+    #[test]
+    fn native_api_routing_falls_back_to_compat_on_custom_non_official_urls() {
+        assert!(should_use_openai_responses(DEFAULT_OPENAI_HTTP_URL));
+        assert!(should_use_openai_responses(DEFAULT_OPENAI_RESPONSES_URL));
+        assert!(should_use_openai_responses("http://127.0.0.1:9999/v1/responses"));
+        assert!(!should_use_openai_responses(
+            "https://my-proxy.example.com/v1/chat/completions"
+        ));
         assert_eq!(
-            CoordinateSpace::Auto.resolve(ProviderId::Local, "qwen3-vl:4b-instruct"),
-            ResolvedCoordSpace::Norm1000
+            normalize_openai_responses_url(DEFAULT_OPENAI_HTTP_URL),
+            DEFAULT_OPENAI_RESPONSES_URL
         );
+
+        assert!(should_use_gemini_native(DEFAULT_GEMINI_HTTP_URL));
+        assert!(should_use_gemini_native(
+            "http://127.0.0.1:9999/v1beta/models/gemini-3.5-flash-lite:streamGenerateContent?alt=sse"
+        ));
+        assert!(!should_use_gemini_native(
+            "https://my-proxy.example.com/v1/chat/completions"
+        ));
         assert_eq!(
-            CoordinateSpace::Pixels.resolve(ProviderId::Gemini, "gemini-2.5-flash"),
-            ResolvedCoordSpace::Pixels
+            build_gemini_native_stream_url(DEFAULT_GEMINI_HTTP_URL, "gemini-3.5-flash-lite"),
+            "https://generativelanguage.googleapis.com/v1beta/models/gemini-3.5-flash-lite:streamGenerateContent?alt=sse"
         );
     }
 }

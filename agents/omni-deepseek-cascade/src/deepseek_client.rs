@@ -5,12 +5,14 @@
 //! Local/OpenAI-compatible servers (Ollama, LM Studio, vLLM — keyless supported).
 
 use crate::config::{redact_secrets, AgentServerConfig, SecretApiKey};
-use crate::cua_client::{CuaDeltaSink, CuaFrameInput, CuaStreamOutcome, CuaTurnTelemetry};
 use crate::providers::ProviderId;
 use anyhow::{Context, Result};
 use futures_util::StreamExt;
 use reqwest::header::{HeaderMap, HeaderValue, ACCEPT, AUTHORIZATION, CONTENT_TYPE};
 use serde_json::{json, Value};
+use sky_bridge_server_kit::lanes::{
+    format_actionable_http_error, CuaDeltaSink, CuaFrameInput, CuaStreamOutcome, CuaTurnTelemetry,
+};
 use std::time::{Duration, Instant};
 use tokio_util::sync::CancellationToken;
 use tracing::{debug, warn};
@@ -41,11 +43,11 @@ pub enum OpenAiCompatVendor {
 impl OpenAiCompatVendor {
     pub fn from_provider(provider: ProviderId, endpoint_url: &str) -> Self {
         match provider {
-            ProviderId::Dashscope => Self::DashScope,
-            ProviderId::Openai => Self::OpenAi,
+            ProviderId::DashScope => Self::DashScope,
+            ProviderId::OpenAi => Self::OpenAi,
             ProviderId::Gemini => Self::Gemini,
-            ProviderId::Openrouter => Self::OpenRouter,
-            ProviderId::Deepseek => Self::DeepSeek,
+            ProviderId::OpenRouter => Self::OpenRouter,
+            ProviderId::DeepSeek => Self::DeepSeek,
             ProviderId::Local => {
                 let lower = endpoint_url.to_ascii_lowercase();
                 if lower.contains(":11434") || lower.contains("ollama") {
@@ -54,7 +56,18 @@ impl OpenAiCompatVendor {
                     Self::Generic
                 }
             }
-            ProviderId::Anthropic => Self::Generic,
+            ProviderId::Anthropic | ProviderId::Fake => Self::Generic,
+        }
+    }
+
+    pub fn to_provider_id(self) -> ProviderId {
+        match self {
+            Self::DashScope => ProviderId::DashScope,
+            Self::OpenAi => ProviderId::OpenAi,
+            Self::Gemini => ProviderId::Gemini,
+            Self::OpenRouter => ProviderId::OpenRouter,
+            Self::DeepSeek => ProviderId::DeepSeek,
+            Self::Ollama | Self::Generic => ProviderId::Local,
         }
     }
 }
@@ -179,7 +192,25 @@ impl DeepSeekCuaClient {
                     body["reasoning_effort"] = json!("none");
                 }
             }
-            OpenAiCompatVendor::OpenAi | OpenAiCompatVendor::Gemini => {
+            OpenAiCompatVendor::OpenAi => {
+                // Modern OpenAI models (`gpt-6-luna`, `gpt-5.4*`, `o*`) reject `max_tokens`
+                // and require `max_completion_tokens`, which is also supported by legacy `gpt-4o`.
+                if let Some(obj) = body.as_object_mut() {
+                    obj.remove("max_tokens");
+                    obj.insert("max_completion_tokens".to_owned(), json!(max_tokens));
+                    if is_openai_reasoning_model(&self.model) {
+                        if enable_thinking {
+                            obj.insert("reasoning_effort".to_owned(), json!("low"));
+                            obj.remove("temperature");
+                        } else {
+                            // `reasoning_effort: "none"` disables slow CoT and keeps `temperature` valid.
+                            obj.insert("reasoning_effort".to_owned(), json!("none"));
+                        }
+                    }
+                }
+                body["stream_options"] = json!({ "include_usage": true });
+            }
+            OpenAiCompatVendor::Gemini => {
                 body["stream_options"] = json!({ "include_usage": true });
             }
             OpenAiCompatVendor::Generic => {}
@@ -265,6 +296,7 @@ impl DeepSeekCuaClient {
                         return Ok(CuaStreamOutcome::Cancelled {
                             partial_content: String::new(),
                             telemetry,
+                            emitted_commands: Vec::new(),
                         });
                     }
                     res = send_fut => res,
@@ -300,11 +332,12 @@ impl DeepSeekCuaClient {
                         let is_retryable = status.as_u16() == 429
                             || status.as_u16() == 408
                             || status.is_server_error();
-                        let err = anyhow::anyhow!(
-                            "CUA HTTP {} error: {}",
+                        let actionable = format_actionable_http_error(
+                            self.vendor.to_provider_id(),
                             status.as_u16(),
-                            scrubbed
+                            &scrubbed,
                         );
+                        let err = anyhow::anyhow!(actionable);
                         if !is_retryable || attempt + 1 >= MAX_PRE_STREAM_ATTEMPTS {
                             return Err(err);
                         }
@@ -326,6 +359,7 @@ impl DeepSeekCuaClient {
                                 return Ok(CuaStreamOutcome::Cancelled {
                                     partial_content: String::new(),
                                     telemetry,
+                                    emitted_commands: Vec::new(),
                                 });
                             }
                             _ = tokio::time::sleep(backoff) => {}
@@ -334,7 +368,12 @@ impl DeepSeekCuaClient {
                     Err(transport_err) => {
                         let scrubbed =
                             redact_secrets(&transport_err.to_string(), self.api_key.expose());
-                        let err = anyhow::anyhow!("CUA HTTP request failed: {scrubbed}");
+                        let actionable = format_actionable_http_error(
+                            self.vendor.to_provider_id(),
+                            0,
+                            &scrubbed,
+                        );
+                        let err = anyhow::anyhow!(actionable);
                         if attempt + 1 >= MAX_PRE_STREAM_ATTEMPTS {
                             return Err(err);
                         }
@@ -355,6 +394,7 @@ impl DeepSeekCuaClient {
                                 return Ok(CuaStreamOutcome::Cancelled {
                                     partial_content: String::new(),
                                     telemetry,
+                                    emitted_commands: Vec::new(),
                                 });
                             }
                             _ = tokio::time::sleep(backoff) => {}
@@ -368,6 +408,7 @@ impl DeepSeekCuaClient {
         let mut byte_stream = response.bytes_stream();
         let mut sse_buffer = Vec::<u8>::with_capacity(4096);
         let mut accumulated = String::with_capacity(256);
+        let mut finish_reason: Option<String> = None;
         let mut saw_done = false;
 
         while !saw_done {
@@ -375,9 +416,11 @@ impl DeepSeekCuaClient {
                 biased;
                 _ = cancel.cancelled() => {
                     telemetry.total_ms = elapsed_ms(started_at);
+                    let emitted = collect_lines(&accumulated);
                     return Ok(CuaStreamOutcome::Cancelled {
                         partial_content: accumulated,
                         telemetry,
+                        emitted_commands: emitted,
                     });
                 }
                 item = byte_stream.next() => item,
@@ -417,6 +460,7 @@ impl DeepSeekCuaClient {
                     started_at,
                     &mut telemetry,
                     &mut accumulated,
+                    &mut finish_reason,
                     sink,
                 )
                 .await?;
@@ -433,6 +477,7 @@ impl DeepSeekCuaClient {
                         started_at,
                         &mut telemetry,
                         &mut accumulated,
+                        &mut finish_reason,
                         sink,
                     )
                     .await?;
@@ -445,6 +490,7 @@ impl DeepSeekCuaClient {
             telemetry.first_line_ms = Some(telemetry.total_ms);
         }
 
+        let truncated = finish_reason.as_deref() == Some("length");
         debug!(
             turn = turn_index,
             vendor = ?self.vendor,
@@ -455,12 +501,18 @@ impl DeepSeekCuaClient {
             prompt_tokens = telemetry.prompt_tokens,
             completion_tokens = telemetry.completion_tokens,
             reasoning_tokens = telemetry.reasoning_tokens,
+            ?finish_reason,
+            truncated,
             "CUA turn stream finished"
         );
 
+        let emitted_commands = collect_lines(&accumulated);
         Ok(CuaStreamOutcome::Completed {
             raw_content: accumulated,
             telemetry,
+            truncated,
+            finish_reason,
+            emitted_commands,
         })
     }
 }
@@ -470,6 +522,7 @@ async fn process_sse_json_payload<S>(
     started_at: Instant,
     telemetry: &mut CuaTurnTelemetry,
     accumulated: &mut String,
+    finish_reason: &mut Option<String>,
     sink: &mut S,
 ) -> Result<()>
 where
@@ -506,6 +559,15 @@ where
         }
     }
 
+    if let Some(fr) = payload
+        .pointer("/choices/0/finish_reason")
+        .and_then(Value::as_str)
+    {
+        if !fr.is_empty() {
+            *finish_reason = Some(fr.to_owned());
+        }
+    }
+
     if let Some(content_delta) = payload
         .pointer("/choices/0/delta/content")
         .and_then(Value::as_str)
@@ -525,6 +587,24 @@ where
     }
 
     Ok(())
+}
+
+fn collect_lines(raw: &str) -> Vec<String> {
+    raw.lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty())
+        .map(str::to_owned)
+        .collect()
+}
+
+fn is_openai_reasoning_model(model: &str) -> bool {
+    let lower = model.trim().to_ascii_lowercase();
+    let slug = lower.rsplit('/').next().unwrap_or(&lower);
+    slug.starts_with("gpt-5")
+        || slug.starts_with("gpt-6")
+        || slug.starts_with("o1")
+        || slug.starts_with("o3")
+        || slug.starts_with("o4")
 }
 
 fn elapsed_ms(started_at: Instant) -> f64 {
@@ -557,12 +637,36 @@ mod tests {
         let openai = DeepSeekCuaClient::with_vendor(
             "https://api.openai.com/v1/chat/completions".into(),
             SecretApiKey::new("test_key"),
-            "gpt-4o".into(),
+            "gpt-6-luna".into(),
             OpenAiCompatVendor::OpenAi,
         )
         .unwrap();
         let oai_body = openai.build_request_body(vec![json!({"role": "user", "content": "hi"})]);
         assert!(oai_body.get("enable_thinking").is_none());
+        assert!(oai_body.get("max_tokens").is_none());
+        assert_eq!(oai_body.get("max_completion_tokens"), Some(&json!(512)));
+        assert_eq!(oai_body.get("reasoning_effort"), Some(&json!("none")));
+        assert_eq!(oai_body.get("temperature"), Some(&json!(0.0)));
+
+        let oai_thinking =
+            openai.build_request_body_with_thinking(vec![json!({"role": "user", "content": "hi"})], true);
+        assert_eq!(oai_thinking.get("reasoning_effort"), Some(&json!("low")));
+        assert!(oai_thinking.get("temperature").is_none());
+
+        let openai_legacy = DeepSeekCuaClient::with_vendor(
+            "https://api.openai.com/v1/chat/completions".into(),
+            SecretApiKey::new("test_key"),
+            "gpt-4o".into(),
+            OpenAiCompatVendor::OpenAi,
+        )
+        .unwrap();
+        let oai_legacy_body =
+            openai_legacy.build_request_body(vec![json!({"role": "user", "content": "hi"})]);
+        assert!(oai_legacy_body.get("reasoning_effort").is_none());
+        assert_eq!(
+            oai_legacy_body.get("max_completion_tokens"),
+            Some(&json!(512))
+        );
 
         let deepseek_direct = DeepSeekCuaClient::with_vendor(
             "https://api.deepseek.com/chat/completions".into(),
@@ -579,7 +683,7 @@ mod tests {
         let or = DeepSeekCuaClient::with_vendor(
             "https://openrouter.ai/api/v1/chat/completions".into(),
             SecretApiKey::new("test_key"),
-            "anthropic/claude-sonnet-4".into(),
+            "anthropic/claude-haiku-5.5".into(),
             OpenAiCompatVendor::OpenRouter,
         )
         .unwrap();
@@ -590,7 +694,7 @@ mod tests {
         let ollama = DeepSeekCuaClient::with_vendor(
             "http://127.0.0.1:11434/v1/chat/completions".into(),
             SecretApiKey::new(""),
-            "qwen3-vl:4b-instruct".into(),
+            "qwen3.5:9b".into(),
             OpenAiCompatVendor::Ollama,
         )
         .unwrap();
@@ -657,9 +761,14 @@ mod tests {
             CuaStreamOutcome::Completed {
                 raw_content,
                 telemetry,
+                truncated,
+                finish_reason,
+                ..
             } => {
                 assert_eq!(raw_content, "move467,162\nclick left");
                 assert_eq!(received_deltas, vec!["move", "467,162\nclick", " left"]);
+                assert!(!truncated);
+                assert_eq!(finish_reason, None);
                 assert_eq!(telemetry.prompt_tokens, 1923);
                 assert_eq!(telemetry.cached_tokens, 1920);
                 assert_eq!(telemetry.image_tokens, 407);
@@ -814,5 +923,48 @@ mod tests {
             }
             CuaStreamOutcome::Cancelled { .. } => panic!("unexpected cancellation"),
         }
+    }
+
+    #[tokio::test]
+    async fn openai_compat_records_finish_reason_length_as_truncated() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut req_buf = vec![0u8; 4096];
+            let _ = socket.read(&mut req_buf).await;
+            let head = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n";
+            socket.write_all(head.as_bytes()).await.unwrap();
+            let sse = "data: {\"choices\":[{\"delta\":{\"content\":\"move500,300\\nmove12\"},\"finish_reason\":\"length\"}]}\n\ndata: [DONE]\n\n";
+            socket.write_all(sse.as_bytes()).await.unwrap();
+            socket.flush().await.unwrap();
+        });
+
+        let client = DeepSeekCuaClient::with_params(
+            format!("http://{addr}/v1/chat/completions"),
+            SecretApiKey::new("test_key"),
+            "deepseek-v4.1-flash-1214".into(),
+        )
+        .unwrap();
+        let frame = CuaFrameInput {
+            width: 1024,
+            height: 640,
+            capture_ntp_ms: 1000,
+            jpeg_bytes: vec![0xFF, 0xD8, 0xFF, 0xD9],
+        };
+        let mut sink = FnDeltaSink(|_d: &str| Ok(()));
+        let outcome = client
+            .stream_turn(
+                1,
+                &frame,
+                vec![json!({"role": "user", "content": "click"})],
+                CancellationToken::new(),
+                &mut sink,
+            )
+            .await
+            .unwrap();
+        assert!(outcome.is_truncated());
+        assert_eq!(outcome.finish_reason(), Some("length"));
     }
 }

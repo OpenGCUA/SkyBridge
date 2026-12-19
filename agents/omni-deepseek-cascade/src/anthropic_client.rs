@@ -6,11 +6,14 @@
 //! tracks prompt/cache/output token telemetry.
 
 use crate::config::{redact_secrets, AgentServerConfig, SecretApiKey};
-use crate::cua_client::{CuaDeltaSink, CuaFrameInput, CuaStreamOutcome, CuaTurnTelemetry};
+use crate::providers::ProviderId;
 use anyhow::{Context, Result};
 use futures_util::StreamExt;
 use reqwest::header::{HeaderMap, HeaderValue, ACCEPT, CONTENT_TYPE};
 use serde_json::{json, Value};
+use sky_bridge_server_kit::lanes::{
+    format_actionable_http_error, CuaDeltaSink, CuaFrameInput, CuaStreamOutcome, CuaTurnTelemetry,
+};
 use std::time::{Duration, Instant};
 use tokio_util::sync::CancellationToken;
 use tracing::{debug, warn};
@@ -100,13 +103,17 @@ impl AnthropicCuaClient {
             }));
         }
 
+        let adaptive_thinking = is_anthropic_adaptive_thinking_model(&self.model);
         let mut body = json!({
             "model": self.model,
-            "max_tokens": 1024,
-            "temperature": 0.0,
+            "max_tokens": if adaptive_thinking { 2048 } else { 1024 },
             "stream": true,
             "messages": anthropic_messages,
         });
+        if !adaptive_thinking {
+            // Claude 5.x models enable adaptive thinking by default and reject custom `temperature`.
+            body["temperature"] = json!(0.0);
+        }
         if !system_parts.is_empty() {
             body["system"] = json!(system_parts.join("\n\n"));
         }
@@ -164,6 +171,7 @@ impl AnthropicCuaClient {
                         return Ok(CuaStreamOutcome::Cancelled {
                             partial_content: String::new(),
                             telemetry,
+                            emitted_commands: Vec::new(),
                         });
                     }
                     res = send_fut => res,
@@ -180,7 +188,9 @@ impl AnthropicCuaClient {
                         let code = status.as_u16();
                         let is_retryable =
                             code == 429 || code == 408 || code == 529 || status.is_server_error();
-                        let err = anyhow::anyhow!("Anthropic CUA HTTP {code} error: {scrubbed}");
+                        let actionable =
+                            format_actionable_http_error(ProviderId::Anthropic, code, &scrubbed);
+                        let err = anyhow::anyhow!(actionable);
                         if !is_retryable || attempt + 1 >= MAX_PRE_STREAM_ATTEMPTS {
                             return Err(err);
                         }
@@ -201,6 +211,7 @@ impl AnthropicCuaClient {
                                 return Ok(CuaStreamOutcome::Cancelled {
                                     partial_content: String::new(),
                                     telemetry,
+                                    emitted_commands: Vec::new(),
                                 });
                             }
                             _ = tokio::time::sleep(backoff) => {}
@@ -209,7 +220,9 @@ impl AnthropicCuaClient {
                     Err(transport_err) => {
                         let scrubbed =
                             redact_secrets(&transport_err.to_string(), self.api_key.expose());
-                        let err = anyhow::anyhow!("Anthropic CUA HTTP request failed: {scrubbed}");
+                        let actionable =
+                            format_actionable_http_error(ProviderId::Anthropic, 0, &scrubbed);
+                        let err = anyhow::anyhow!(actionable);
                         if attempt + 1 >= MAX_PRE_STREAM_ATTEMPTS {
                             return Err(err);
                         }
@@ -229,6 +242,7 @@ impl AnthropicCuaClient {
                                 return Ok(CuaStreamOutcome::Cancelled {
                                     partial_content: String::new(),
                                     telemetry,
+                                    emitted_commands: Vec::new(),
                                 });
                             }
                             _ = tokio::time::sleep(backoff) => {}
@@ -242,6 +256,7 @@ impl AnthropicCuaClient {
         let mut byte_stream = response.bytes_stream();
         let mut sse_buffer = Vec::<u8>::with_capacity(4096);
         let mut accumulated = String::with_capacity(256);
+        let mut stop_reason: Option<String> = None;
         let mut saw_done = false;
 
         while !saw_done {
@@ -249,9 +264,11 @@ impl AnthropicCuaClient {
                 biased;
                 _ = cancel.cancelled() => {
                     telemetry.total_ms = elapsed_ms(started_at);
+                    let emitted = collect_lines(&accumulated);
                     return Ok(CuaStreamOutcome::Cancelled {
                         partial_content: accumulated,
                         telemetry,
+                        emitted_commands: emitted,
                     });
                 }
                 item = byte_stream.next() => item,
@@ -286,6 +303,7 @@ impl AnthropicCuaClient {
                     started_at,
                     &mut telemetry,
                     &mut accumulated,
+                    &mut stop_reason,
                     sink,
                 )
                 .await?
@@ -301,6 +319,7 @@ impl AnthropicCuaClient {
             telemetry.first_line_ms = Some(telemetry.total_ms);
         }
 
+        let truncated = stop_reason.as_deref() == Some("max_tokens");
         debug!(
             turn = turn_index,
             ttft_ms = ?telemetry.ttft_ms,
@@ -308,12 +327,18 @@ impl AnthropicCuaClient {
             prompt_tokens = telemetry.prompt_tokens,
             cached_tokens = telemetry.cached_tokens,
             completion_tokens = telemetry.completion_tokens,
+            ?stop_reason,
+            truncated,
             "Anthropic CUA turn stream finished"
         );
 
+        let emitted_commands = collect_lines(&accumulated);
         Ok(CuaStreamOutcome::Completed {
             raw_content: accumulated,
             telemetry,
+            truncated,
+            finish_reason: stop_reason,
+            emitted_commands,
         })
     }
 }
@@ -372,6 +397,7 @@ async fn process_anthropic_sse_payload<S>(
     started_at: Instant,
     telemetry: &mut CuaTurnTelemetry,
     accumulated: &mut String,
+    stop_reason: &mut Option<String>,
     sink: &mut S,
 ) -> Result<bool>
 where
@@ -413,6 +439,14 @@ where
             }
         }
         "message_delta" => {
+            if let Some(sr) = payload
+                .pointer("/delta/stop_reason")
+                .and_then(Value::as_str)
+            {
+                if !sr.is_empty() {
+                    *stop_reason = Some(sr.to_owned());
+                }
+            }
             if let Some(ot) = payload
                 .pointer("/usage/output_tokens")
                 .and_then(Value::as_u64)
@@ -433,6 +467,22 @@ where
     Ok(false)
 }
 
+fn collect_lines(raw: &str) -> Vec<String> {
+    raw.lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty())
+        .map(str::to_owned)
+        .collect()
+}
+
+fn is_anthropic_adaptive_thinking_model(model: &str) -> bool {
+    let lower = model.trim().to_ascii_lowercase();
+    lower.contains("-5-")
+        || lower.ends_with("-5")
+        || lower.contains("-5.")
+        || lower.starts_with("claude-5")
+}
+
 fn elapsed_ms(started_at: Instant) -> f64 {
     started_at.elapsed().as_secs_f64() * 1_000.0
 }
@@ -449,7 +499,7 @@ mod tests {
         let client = AnthropicCuaClient::with_params(
             "http://127.0.0.1:9/v1/messages".into(),
             SecretApiKey::new("test_key"),
-            "claude-sonnet-4-20250514".into(),
+            "claude-haiku-5-5".into(),
         )
         .unwrap();
         let body = client.build_request_body(vec![
@@ -463,6 +513,11 @@ mod tests {
             }),
         ]);
         assert_eq!(body["system"], "Output og commands");
+        assert_eq!(body["max_tokens"], 2048);
+        assert!(
+            body.get("temperature").is_none(),
+            "Claude 5.x adaptive thinking models must omit temperature"
+        );
         assert_eq!(body["messages"][0]["role"], "user");
         // Image block placed before text block
         assert_eq!(body["messages"][0]["content"][0]["type"], "image");
@@ -476,6 +531,16 @@ mod tests {
         );
         assert_eq!(body["messages"][0]["content"][1]["type"], "text");
         assert_eq!(body["messages"][0]["content"][1]["text"], "Click button");
+
+        let legacy = AnthropicCuaClient::with_params(
+            "http://127.0.0.1:9/v1/messages".into(),
+            SecretApiKey::new("test_key"),
+            "claude-sonnet-4-6".into(),
+        )
+        .unwrap();
+        let legacy_body = legacy.build_request_body(vec![json!({"role": "user", "content": "hi"})]);
+        assert_eq!(legacy_body["max_tokens"], 1024);
+        assert_eq!(legacy_body["temperature"], 0.0);
     }
 
     #[tokio::test]
@@ -509,7 +574,7 @@ mod tests {
         let client = AnthropicCuaClient::with_params(
             format!("http://{addr}/v1/messages"),
             SecretApiKey::new("test_anthropic_key"),
-            "claude-sonnet-4-20250514".into(),
+            "claude-haiku-5-5".into(),
         )
         .unwrap();
         let frame = CuaFrameInput {
@@ -538,14 +603,66 @@ mod tests {
             CuaStreamOutcome::Completed {
                 raw_content,
                 telemetry,
+                truncated,
+                ..
             } => {
                 assert_eq!(raw_content, "move300,200\nclick left\n");
                 assert_eq!(received, vec!["move300,200\n", "click left\n"]);
+                assert!(!truncated);
                 assert_eq!(telemetry.prompt_tokens, 1200);
                 assert_eq!(telemetry.cached_tokens, 900);
                 assert_eq!(telemetry.completion_tokens, 9);
             }
             CuaStreamOutcome::Cancelled { .. } => panic!("unexpected cancel"),
         }
+    }
+
+    #[tokio::test]
+    async fn anthropic_marks_max_tokens_stop_reason_as_truncated() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut req_buf = vec![0u8; 4096];
+            let _ = socket.read(&mut req_buf).await;
+            let head = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n";
+            socket.write_all(head.as_bytes()).await.unwrap();
+            let events = [
+                "event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"move300,200\\nmove12\"}}\n\n",
+                "event: message_delta\ndata: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"max_tokens\"},\"usage\":{\"output_tokens\":1024}}\n\n",
+                "event: message_stop\ndata: {\"type\":\"message_stop\"}\n\n",
+            ];
+            for ev in events {
+                socket.write_all(ev.as_bytes()).await.unwrap();
+                socket.flush().await.unwrap();
+            }
+        });
+
+        let client = AnthropicCuaClient::with_params(
+            format!("http://{addr}/v1/messages"),
+            SecretApiKey::new("test_anthropic_key"),
+            "claude-haiku-5-5".into(),
+        )
+        .unwrap();
+        let frame = CuaFrameInput {
+            width: 1024,
+            height: 640,
+            capture_ntp_ms: 1000,
+            jpeg_bytes: vec![0xFF, 0xD8, 0xFF, 0xD9],
+        };
+        let mut sink = FnDeltaSink(|_d: &str| Ok(()));
+        let outcome = client
+            .stream_turn(
+                1,
+                &frame,
+                vec![json!({"role": "user", "content": "click"})],
+                CancellationToken::new(),
+                &mut sink,
+            )
+            .await
+            .unwrap();
+        assert!(outcome.is_truncated());
+        assert_eq!(outcome.finish_reason(), Some("max_tokens"));
     }
 }

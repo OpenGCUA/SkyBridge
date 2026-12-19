@@ -22,6 +22,28 @@ struct ManagedAgentProviderPreset: Codable, Identifiable, Equatable {
     let default_cua_model: String
     let default_base_url: String
     let custom_base_url_supported: Bool
+    let realtime_voice_supported: Bool?
+    let stt_supported: Bool?
+    let curated_cua_models: [String]?
+
+    var supportsRealtimeVoice: Bool {
+        realtime_voice_supported ?? voice_supported
+    }
+
+    var supportsStt: Bool {
+        stt_supported ?? false
+    }
+
+    var isOfflineFake: Bool {
+        id == "fake"
+    }
+
+    var fallbackCuratedModels: [String] {
+        if let curated = curated_cua_models, !curated.isEmpty {
+            return curated
+        }
+        return default_cua_model.isEmpty ? [] : [default_cua_model]
+    }
 
     static let dashscopeFallback = ManagedAgentProviderPreset(
         id: "dashscope",
@@ -35,8 +57,42 @@ struct ManagedAgentProviderPreset: Codable, Identifiable, Equatable {
         default_voice_model: "qwen3.8-omni-flash-realtime",
         default_cua_model: "deepseek-v4.1-flash-1214",
         default_base_url: "https://dashscope.aliyuncs.com/compatible-mode/v1/chat/completions",
-        custom_base_url_supported: true
+        custom_base_url_supported: true,
+        realtime_voice_supported: true,
+        stt_supported: false,
+        curated_cua_models: ["deepseek-v4.1-flash-1214"]
     )
+}
+
+struct DiscoveredModelInfo: Codable, Identifiable, Equatable {
+    let id: String
+    let name: String
+    let supports_vision: Bool
+    let context_length: Int?
+    let recommended: Bool
+}
+
+struct ModelDiscoveryResponse: Codable {
+    let ok: Bool
+    let provider: String?
+    let models: [DiscoveredModelInfo]?
+    let error: String?
+}
+
+enum DemoVoiceLane: String, CaseIterable, Identifiable {
+    case auto
+    case openai
+    case gemini
+    case dashscope
+    case stt
+    case none
+
+    var id: String { rawValue }
+
+    static func normalized(_ raw: String?) -> String {
+        let trimmed = (raw ?? "").trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        return DemoVoiceLane(rawValue: trimmed)?.rawValue ?? DemoVoiceLane.auto.rawValue
+    }
 }
 
 struct BridgeStatusResponse: Codable {
@@ -70,6 +126,8 @@ struct BridgeStatusResponse: Codable {
     let managed_local_agent_voice_model: String?
     let managed_local_agent_base_url: String?
     let managed_local_agent_voice_supported: Bool?
+    let managed_local_agent_voice_provider: String?
+    let managed_local_agent_stt_url: String?
     let managed_local_agent_providers: [ManagedAgentProviderPreset]?
     let trace_dir: String
     let trajectory_count: Int?
@@ -79,11 +137,19 @@ struct BridgeStatusResponse: Codable {
     }
 }
 
+enum AgentServerSource: String, CaseIterable, Identifiable {
+    case demo
+    case custom
+
+    var id: String { rawValue }
+}
+
 @MainActor
 final class BridgeViewModel: ObservableObject {
     @Published var bridgeOnline: Bool = false
     @Published var status: BridgeStatusResponse?
-    @Published var urlInput: String = "http://127.0.0.1:8765"
+    @Published var activeServerSource: AgentServerSource = .demo
+    @Published var urlInput: String = ""
     @Published var presetNameInput: String = ""
     @Published var isSwitching: Bool = false
     @Published var isRunningBootstrap: Bool = false
@@ -93,7 +159,10 @@ final class BridgeViewModel: ObservableObject {
     @Published var demoCuaModelDraft: String = ""
     @Published var demoVoiceModelDraft: String = ""
     @Published var demoBaseUrlDraft: String = ""
-    @Published var showDemoKeyEditor: Bool = false
+    @Published var demoVoiceProviderDraft: String = DemoVoiceLane.auto.rawValue
+    @Published var demoSttUrlDraft: String = ""
+    @Published var discoveredModelsByProvider: [String: [DiscoveredModelInfo]] = [:]
+    @Published var isLoadingDiscoveredModels: Bool = false
     @Published var showDemoAdvancedOptions: Bool = false
     @Published var isUpdatingDemoAgent: Bool = false
     @Published var bannerMessage: String?
@@ -126,12 +195,16 @@ final class BridgeViewModel: ObservableObject {
 
     private var timer: Timer?
     private var didSyncInitialURL = false
+    private var didSyncInitialServerSource = false
     private var didSyncInitialDemoConfig = false
     private var didAttemptAutoLaunch = false
     private var didReportInitialStatus = false
     private var pendingOnboardingFallback = false
     private let hadStoredOnboardingPreference: Bool
     private var ownedBridgeProcess: Process?
+    private var discoveredModelCacheKeyByProvider: [String: String] = [:]
+    private var activeModelDiscoveryKey: String?
+    private var modelDiscoveryTask: Task<Void, Never>?
     var onInitialStatusLoaded: ((BridgeStatusResponse) -> Void)?
     var onInitialOnboardingFallback: (() -> Void)?
     var onEnsureControlWindowVisible: (() -> Void)?
@@ -507,8 +580,21 @@ final class BridgeViewModel: ObservableObject {
                 }
                 onInitialStatusLoaded?(decoded)
             }
+            if !didSyncInitialServerSource {
+                if decoded.managed_local_agent_running
+                    || (decoded.managed_local_agent_available && Self.isBuiltinDemoURL(decoded.upstream_url)) {
+                    self.activeServerSource = .demo
+                } else {
+                    self.activeServerSource = .custom
+                }
+                self.didSyncInitialServerSource = true
+            }
             if !didSyncInitialURL {
-                self.urlInput = decoded.upstream_url
+                if !decoded.managed_local_agent_available || !Self.isBuiltinDemoURL(decoded.upstream_url) {
+                    self.urlInput = decoded.upstream_url
+                } else {
+                    self.urlInput = ""
+                }
                 self.didSyncInitialURL = true
             }
             if !didSyncInitialDemoConfig {
@@ -524,6 +610,122 @@ final class BridgeViewModel: ObservableObject {
         } catch {
             self.bridgeOnline = false
         }
+    }
+
+    static func normalizedURLString(_ raw: String) -> String {
+        var s = raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        while s.hasSuffix("/") {
+            s.removeLast()
+        }
+        return s
+    }
+
+    static func isBuiltinDemoURL(_ raw: String) -> Bool {
+        let norm = normalizedURLString(raw)
+        return norm == "http://127.0.0.1:8765"
+            || norm == "http://localhost:8765"
+            || norm == "http://[::1]:8765"
+    }
+
+    static func isBuiltinDemoPreset(_ preset: BridgePreset) -> Bool {
+        if isBuiltinDemoURL(preset.url) {
+            return true
+        }
+        let lowerName = preset.name.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        return lowerName == "local default server (127.0.0.1:8765)"
+            || lowerName == "built-in quick-start demo"
+            || lowerName == "built-in demo server"
+            || preset.name.contains("本机默认级联")
+            || preset.name.contains("内置 Quick-Start Demo")
+    }
+
+    func filteredCustomPresets(for st: BridgeStatusResponse) -> [BridgePreset] {
+        guard st.managed_local_agent_available else {
+            return st.presets
+        }
+        return st.presets.filter { !Self.isBuiltinDemoPreset($0) }
+    }
+
+    func togglePower() async {
+        guard let st = status else { return }
+        if st.mode == "custom" {
+            await switchMode(to: "official")
+            return
+        }
+
+        let source: AgentServerSource = st.managed_local_agent_available ? activeServerSource : .custom
+        switch source {
+        case .demo:
+            if st.managed_local_agent_running {
+                await switchMode(
+                    to: "custom",
+                    customURL: "http://127.0.0.1:8765",
+                    presetName: L("Built-in Quick-Start Demo", "内置 Quick-Start Demo")
+                )
+            } else {
+                let preset = demoPreset(for: selectedDemoProviderId)
+                let trimmedKey = demoApiKeyDraft.trimmingCharacters(in: .whitespacesAndNewlines)
+                let ready = !preset.key_required || preset.key_configured || !trimmedKey.isEmpty
+                if ready {
+                    await saveDemoConfig(andStart: true)
+                } else {
+                    bannerMessage = L(
+                        "Enter \(preset.key_env) for \(preset.name) below (or switch to Custom Server).",
+                        "请在下方输入 \(preset.name) 的 \(preset.key_env)（或切换至「自定义地址」）。"
+                    )
+                }
+            }
+        case .custom:
+            let trimmed = urlInput.trimmingCharacters(in: .whitespacesAndNewlines)
+            let targetURL: String = {
+                if !trimmed.isEmpty {
+                    return trimmed
+                }
+                if !Self.isBuiltinDemoURL(st.upstream_url), !st.upstream_url.isEmpty {
+                    return st.upstream_url
+                }
+                if let firstCustom = filteredCustomPresets(for: st).first {
+                    return firstCustom.url
+                }
+                return ""
+            }()
+            guard !targetURL.isEmpty else {
+                bannerMessage = L(
+                    "Enter a custom server URL (http:// or https://) below first.",
+                    "请先在下方输入自定义 Agent Server 地址（http:// 或 https://）。"
+                )
+                return
+            }
+            await applyCustomServer(url: targetURL, presetName: presetNameInput)
+        }
+    }
+
+    func applyCustomServer(url customURL: String, presetName: String? = nil) async {
+        let trimmed = customURL.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else {
+            bannerMessage = L(
+                "Enter a custom server URL starting with http:// or https://.",
+                "请输入以 http:// 或 https:// 开头的自定义服务地址。"
+            )
+            return
+        }
+        if status?.managed_local_agent_running == true && !Self.isBuiltinDemoURL(trimmed) {
+            await stopManagedLocalAgentSilently()
+        }
+        await switchMode(to: "custom", customURL: trimmed, presetName: presetName)
+    }
+
+    private func stopManagedLocalAgentSilently() async {
+        guard let url = URL(string: "\(adminBaseURL)/admin/v1/local-agent") else { return }
+        isUpdatingDemoAgent = true
+        defer { isUpdatingDemoAgent = false }
+
+        var req = URLRequest(url: url)
+        req.httpMethod = "POST"
+        req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        req.httpBody = try? JSONSerialization.data(withJSONObject: ["action": "stop"])
+        req.timeoutInterval = 5.0
+        _ = try? await URLSession.shared.data(for: req)
     }
 
     func switchMode(to mode: String, customURL: String? = nil, presetName: String? = nil) async {
@@ -552,7 +754,8 @@ final class BridgeViewModel: ObservableObject {
         do {
             let (_, resp) = try await URLSession.shared.data(for: req)
             if let http = resp as? HTTPURLResponse, http.statusCode == 200 {
-                if let customURL {
+                if let customURL,
+                   !(status?.managed_local_agent_available == true && Self.isBuiltinDemoURL(customURL)) {
                     self.urlInput = customURL
                 }
                 self.presetNameInput = ""
@@ -610,7 +813,10 @@ final class BridgeViewModel: ObservableObject {
             default_voice_model: ManagedAgentProviderPreset.dashscopeFallback.default_voice_model,
             default_cua_model: ManagedAgentProviderPreset.dashscopeFallback.default_cua_model,
             default_base_url: ManagedAgentProviderPreset.dashscopeFallback.default_base_url,
-            custom_base_url_supported: true
+            custom_base_url_supported: true,
+            realtime_voice_supported: true,
+            stt_supported: false,
+            curated_cua_models: ManagedAgentProviderPreset.dashscopeFallback.curated_cua_models
         )
         return [legacyFallback]
     }
@@ -619,6 +825,25 @@ final class BridgeViewModel: ObservableObject {
         availableDemoProviders.first(where: { $0.id == id })
             ?? availableDemoProviders.first
             ?? ManagedAgentProviderPreset.dashscopeFallback
+    }
+
+    func effectiveRealtimeVoicePreset(for providerId: String, voiceLane: String? = nil) -> ManagedAgentProviderPreset? {
+        let preset = demoPreset(for: providerId)
+        if preset.isOfflineFake {
+            return nil
+        }
+        let lane = DemoVoiceLane.normalized(voiceLane ?? demoVoiceProviderDraft)
+        switch lane {
+        case DemoVoiceLane.openai.rawValue,
+             DemoVoiceLane.gemini.rawValue,
+             DemoVoiceLane.dashscope.rawValue:
+            return availableDemoProviders.first(where: { $0.id == lane })
+        case DemoVoiceLane.stt.rawValue,
+             DemoVoiceLane.none.rawValue:
+            return nil
+        default:
+            return preset.supportsRealtimeVoice ? preset : nil
+        }
     }
 
     func syncDemoDraftsFromStatus(_ st: BridgeStatusResponse, forceProvider: Bool) {
@@ -630,6 +855,10 @@ final class BridgeViewModel: ObservableObject {
             return
         }
         let preset = demoPreset(for: activeId)
+        demoVoiceProviderDraft = DemoVoiceLane.normalized(st.managed_local_agent_voice_provider)
+        demoSttUrlDraft = (st.managed_local_agent_stt_url ?? "")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+
         if let cua = st.managed_local_agent_cua_model,
            !cua.isEmpty,
            cua != preset.default_cua_model {
@@ -637,9 +866,11 @@ final class BridgeViewModel: ObservableObject {
         } else {
             demoCuaModelDraft = ""
         }
+        let defaultVoiceModel = effectiveRealtimeVoicePreset(for: activeId, voiceLane: demoVoiceProviderDraft)?
+            .default_voice_model
         if let voice = st.managed_local_agent_voice_model,
            !voice.isEmpty,
-           voice != preset.default_voice_model {
+           voice != defaultVoiceModel {
             demoVoiceModelDraft = voice
         } else {
             demoVoiceModelDraft = ""
@@ -651,20 +882,14 @@ final class BridgeViewModel: ObservableObject {
         } else {
             demoBaseUrlDraft = ""
         }
-        let hasOverrides = !demoCuaModelDraft.isEmpty || !demoVoiceModelDraft.isEmpty || !demoBaseUrlDraft.isEmpty
+        let hasVoiceOverrides = !preset.isOfflineFake && (
+            demoVoiceProviderDraft != DemoVoiceLane.auto.rawValue || !demoSttUrlDraft.isEmpty
+        )
+        let hasOverrides = !demoCuaModelDraft.isEmpty
+            || !demoVoiceModelDraft.isEmpty
+            || !demoBaseUrlDraft.isEmpty
+            || hasVoiceOverrides
         showDemoAdvancedOptions = (activeId == "local" || hasOverrides)
-    }
-
-    func toggleDemoConfigEditor() {
-        if !showDemoKeyEditor {
-            if let st = status {
-                syncDemoDraftsFromStatus(st, forceProvider: true)
-            }
-            demoApiKeyDraft = ""
-            showDemoKeyEditor = true
-        } else {
-            showDemoKeyEditor = false
-        }
     }
 
     func selectDemoProvider(_ providerId: String) {
@@ -677,7 +902,95 @@ final class BridgeViewModel: ObservableObject {
             demoCuaModelDraft = ""
             demoVoiceModelDraft = ""
             demoBaseUrlDraft = ""
-            showDemoAdvancedOptions = (providerId == "local")
+            if providerId == "fake" {
+                showDemoAdvancedOptions = false
+            } else if providerId == "local" {
+                showDemoAdvancedOptions = true
+            } else {
+                showDemoAdvancedOptions = false
+            }
+        }
+        if showDemoAdvancedOptions {
+            fetchDiscoveredModelsIfNeeded(for: providerId)
+        } else {
+            modelDiscoveryTask?.cancel()
+            activeModelDiscoveryKey = nil
+            isLoadingDiscoveredModels = false
+        }
+    }
+
+    func fetchDiscoveredModelsIfNeeded(for providerId: String) {
+        fetchDiscoveredModels(for: providerId, force: false)
+    }
+
+    func fetchDiscoveredModels(for providerId: String, force: Bool = false) {
+        let preset = demoPreset(for: providerId)
+        if preset.isOfflineFake {
+            modelDiscoveryTask?.cancel()
+            activeModelDiscoveryKey = nil
+            isLoadingDiscoveredModels = false
+            return
+        }
+        let baseOverride = preset.custom_base_url_supported
+            ? demoBaseUrlDraft.trimmingCharacters(in: .whitespacesAndNewlines)
+            : ""
+        let cacheKey = "\(providerId)|\(baseOverride)"
+        if !force {
+            if activeModelDiscoveryKey == cacheKey {
+                return
+            }
+            if discoveredModelCacheKeyByProvider[providerId] == cacheKey,
+               discoveredModelsByProvider[providerId] != nil {
+                return
+            }
+        }
+
+        modelDiscoveryTask?.cancel()
+        activeModelDiscoveryKey = cacheKey
+        isLoadingDiscoveredModels = true
+
+        modelDiscoveryTask = Task { [weak self] in
+            guard let self else { return }
+            var components = URLComponents(string: "\(self.adminBaseURL)/admin/v1/models")
+            var queryItems = [URLQueryItem(name: "provider", value: providerId)]
+            if !baseOverride.isEmpty {
+                queryItems.append(URLQueryItem(name: "base_url", value: baseOverride))
+            }
+            components?.queryItems = queryItems
+
+            guard let url = components?.url else {
+                if !Task.isCancelled && self.activeModelDiscoveryKey == cacheKey {
+                    self.activeModelDiscoveryKey = nil
+                    self.isLoadingDiscoveredModels = false
+                }
+                return
+            }
+
+            var req = URLRequest(url: url)
+            req.timeoutInterval = 4.0
+
+            do {
+                let (data, resp) = try await URLSession.shared.data(for: req)
+                guard !Task.isCancelled else { return }
+                if let http = resp as? HTTPURLResponse,
+                   http.statusCode == 200,
+                   let decoded = try? JSONDecoder().decode(ModelDiscoveryResponse.self, from: data),
+                   decoded.ok,
+                   let models = decoded.models,
+                   !models.isEmpty {
+                    var seen = Set<String>()
+                    let unique = models.filter { seen.insert($0.id).inserted }
+                    self.discoveredModelsByProvider[providerId] = unique
+                    self.discoveredModelCacheKeyByProvider[providerId] = cacheKey
+                }
+            } catch {
+                // Silent fallback to preset.curated_cua_models
+            }
+
+            if !Task.isCancelled && self.activeModelDiscoveryKey == cacheKey {
+                self.activeModelDiscoveryKey = nil
+                self.isLoadingDiscoveredModels = false
+            }
         }
     }
 
@@ -686,39 +999,12 @@ final class BridgeViewModel: ObservableObject {
             await performManagedLocalAgentAction(
                 payload: ["action": "stop"],
                 clearDraftOnSuccess: false,
-                collapseEditorOnSuccess: false,
                 autoSwitchToLocal: false
             )
             return
         }
 
-        if showDemoKeyEditor {
-            await saveDemoConfig(andStart: true)
-            return
-        }
-
-        let activeId = status?.managed_local_agent_provider ?? selectedDemoProviderId
-        let preset = demoPreset(for: activeId)
-        let ready = status?.managed_local_agent_ready_to_start
-            ?? (!preset.key_required || preset.key_configured)
-        if !ready {
-            if let st = status {
-                syncDemoDraftsFromStatus(st, forceProvider: true)
-            }
-            showDemoKeyEditor = true
-            bannerMessage = L(
-                "Enter \(preset.key_env) for \(preset.name) (or pick another provider) to start the Demo Server.",
-                "请先配置 \(preset.name) 的 \(preset.key_env)（或切换其他提供商），即可启动内置 Demo Server。"
-            )
-            return
-        }
-
-        await performManagedLocalAgentAction(
-            payload: ["action": "start"],
-            clearDraftOnSuccess: false,
-            collapseEditorOnSuccess: false,
-            autoSwitchToLocal: true
-        )
+        await saveDemoConfig(andStart: true)
     }
 
     func saveDemoConfig(andStart: Bool) async {
@@ -727,6 +1013,8 @@ final class BridgeViewModel: ObservableObject {
         let trimmedCua = demoCuaModelDraft.trimmingCharacters(in: .whitespacesAndNewlines)
         let trimmedVoice = demoVoiceModelDraft.trimmingCharacters(in: .whitespacesAndNewlines)
         let trimmedBase = demoBaseUrlDraft.trimmingCharacters(in: .whitespacesAndNewlines)
+        let normalizedVoiceProvider = DemoVoiceLane.normalized(demoVoiceProviderDraft)
+        let trimmedSttUrl = demoSttUrlDraft.trimmingCharacters(in: .whitespacesAndNewlines)
 
         if andStart && preset.key_required && !preset.key_configured && trimmedKey.isEmpty {
             bannerMessage = L(
@@ -736,15 +1024,37 @@ final class BridgeViewModel: ObservableObject {
             return
         }
 
+        if !preset.isOfflineFake && normalizedVoiceProvider == DemoVoiceLane.stt.rawValue && !trimmedSttUrl.isEmpty {
+            let lower = trimmedSttUrl.lowercased()
+            if !lower.hasPrefix("http://") && !lower.hasPrefix("https://") {
+                bannerMessage = L(
+                    "STT URL must start with http:// or https://.",
+                    "STT 地址必须以 http:// 或 https:// 开头。"
+                )
+                return
+            }
+        }
+
         var payload: [String: Any] = [
             "action": andStart ? "start" : "save_config",
             "provider": preset.id,
             "cua_model": trimmedCua
         ]
-        if !trimmedKey.isEmpty {
+        if !preset.isOfflineFake && !trimmedKey.isEmpty {
             payload["api_key"] = trimmedKey
         }
-        if preset.voice_supported {
+        if !preset.isOfflineFake {
+            payload["voice_provider"] = normalizedVoiceProvider
+            if normalizedVoiceProvider == DemoVoiceLane.stt.rawValue || trimmedSttUrl.isEmpty {
+                payload["stt_url"] = trimmedSttUrl
+            } else {
+                let lower = trimmedSttUrl.lowercased()
+                if lower.hasPrefix("http://") || lower.hasPrefix("https://") {
+                    payload["stt_url"] = trimmedSttUrl
+                }
+            }
+        }
+        if effectiveRealtimeVoicePreset(for: preset.id, voiceLane: normalizedVoiceProvider) != nil {
             payload["voice_model"] = trimmedVoice
         }
         if preset.custom_base_url_supported {
@@ -754,9 +1064,14 @@ final class BridgeViewModel: ObservableObject {
         await performManagedLocalAgentAction(
             payload: payload,
             clearDraftOnSuccess: !trimmedKey.isEmpty,
-            collapseEditorOnSuccess: andStart,
             autoSwitchToLocal: andStart
         )
+        if bannerMessage == nil {
+            discoveredModelCacheKeyByProvider.removeValue(forKey: selectedDemoProviderId)
+            if showDemoAdvancedOptions {
+                fetchDiscoveredModels(for: selectedDemoProviderId, force: true)
+            }
+        }
     }
 
     func clearDemoApiKey(provider: String? = nil) async {
@@ -767,7 +1082,6 @@ final class BridgeViewModel: ObservableObject {
         await performManagedLocalAgentAction(
             payload: payload,
             clearDraftOnSuccess: true,
-            collapseEditorOnSuccess: false,
             autoSwitchToLocal: false
         )
     }
@@ -775,7 +1089,6 @@ final class BridgeViewModel: ObservableObject {
     private func performManagedLocalAgentAction(
         payload: [String: Any],
         clearDraftOnSuccess: Bool,
-        collapseEditorOnSuccess: Bool,
         autoSwitchToLocal: Bool
     ) async {
         guard let url = URL(string: "\(adminBaseURL)/admin/v1/local-agent") else { return }
@@ -783,7 +1096,6 @@ final class BridgeViewModel: ObservableObject {
         bannerMessage = nil
         defer { isUpdatingDemoAgent = false }
 
-        let action = payload["action"] as? String ?? ""
         var req = URLRequest(url: url)
         req.httpMethod = "POST"
         req.setValue("application/json", forHTTPHeaderField: "Content-Type")
@@ -797,14 +1109,11 @@ final class BridgeViewModel: ObservableObject {
                 if clearDraftOnSuccess {
                     demoApiKeyDraft = ""
                 }
-                if collapseEditorOnSuccess {
-                    showDemoKeyEditor = false
-                }
                 if autoSwitchToLocal {
                     try? await Task.sleep(nanoseconds: 250_000_000)
                     let curMode = status?.mode ?? "custom"
                     let curURL = status?.upstream_url ?? ""
-                    if curMode != "custom" || curURL != "http://127.0.0.1:8765" {
+                    if curMode != "custom" || !Self.isBuiltinDemoURL(curURL) {
                         await switchMode(
                             to: "custom",
                             customURL: "http://127.0.0.1:8765",
@@ -831,9 +1140,6 @@ final class BridgeViewModel: ObservableObject {
                         "Built-in Demo Server action failed (HTTP \(code)).",
                         "内置 Demo Server 操作失败（HTTP \(code)）。"
                     )
-                }
-                if action == "start" {
-                    showDemoKeyEditor = true
                 }
                 await refreshStatus()
             }
@@ -1274,10 +1580,7 @@ struct BridgePopoverView: View {
                         .lineLimit(3)
                         .help(reason)
                 }
-                customEndpointCard(st: st)
-                if st.managed_local_agent_available {
-                    demoServerCard(st: st)
-                }
+                agentServerCard(st: st)
             }
 
             trajectoryLauncherCard
@@ -1338,9 +1641,13 @@ struct BridgePopoverView: View {
 
     private func vpnHeroSwitchCard(st: BridgeStatusResponse) -> some View {
         let isCustomOn = (st.mode == "custom")
+        let isDemoRoute = st.managed_local_agent_available && BridgeViewModel.isBuiltinDemoURL(st.upstream_url)
+        let effectiveSource: AgentServerSource = st.managed_local_agent_available ? vm.activeServerSource : .custom
+        let isBusy = vm.isSwitching || vm.isUpdatingDemoAgent
         let title: String = {
             if !isCustomOn { return l10n.text("Official OpenAI Direct", "官方 OpenAI 直连") }
             if !st.customRouteReady { return l10n.text("Routing inactive", "自定义分流未生效") }
+            if isDemoRoute { return l10n.text("Demo Server Active", "内置 Demo 已开启") }
             return l10n.text("Custom Server Active", "自定义 Server 已开启")
         }()
         let pillText: String = {
@@ -1364,11 +1671,7 @@ struct BridgePopoverView: View {
         return MenuControlCard {
             HStack(spacing: 13) {
                 Button {
-                    if isCustomOn {
-                        Task { await vm.switchMode(to: "official") }
-                    } else {
-                        Task { await vm.switchMode(to: "custom", customURL: vm.urlInput) }
-                    }
+                    Task { await vm.togglePower() }
                 } label: {
                     ZStack {
                         // Outer soft halo ring
@@ -1393,7 +1696,7 @@ struct BridgePopoverView: View {
                                 y: isCustomOn ? 3 : 1
                             )
 
-                        if vm.isSwitching {
+                        if isBusy {
                             ProgressView()
                                 .controlSize(.small)
                                 .tint(isCustomOn ? .white : .secondary)
@@ -1406,10 +1709,12 @@ struct BridgePopoverView: View {
                     .animation(.spring(response: 0.26, dampingFraction: 0.78), value: isCustomOn)
                 }
                 .buttonStyle(.plain)
-                .disabled(vm.isSwitching)
+                .disabled(isBusy)
                 .help(isCustomOn
-                      ? l10n.text("Turn off custom routing and return to official OpenAI", "点击关闭自定义代理，切回官方 OpenAI 直连")
-                      : l10n.text("Turn on routing to your custom Agent Server", "点击开启自定义 Agent Server 代理"))
+                      ? l10n.text("Turn off agent routing and return to official OpenAI", "点击关闭代理，切回官方 OpenAI 直连")
+                      : (effectiveSource == .demo
+                         ? l10n.text("Start built-in Demo Server and route traffic to it", "点击启动内置 Demo Server 并开启分流")
+                         : l10n.text("Turn on routing to your custom Agent Server", "点击开启自定义 Agent Server 代理")))
 
                 VStack(alignment: .leading, spacing: 3) {
                     HStack(alignment: .center, spacing: 6) {
@@ -1439,7 +1744,9 @@ struct BridgePopoverView: View {
 
                     Text(isCustomOn
                          ? l10n.text("Click to return to Official OpenAI", "点击大开关关闭并切回官方 OpenAI")
-                         : l10n.text("Click to route to Custom Server", "点击大开关切入自定义 Agent Server"))
+                         : (effectiveSource == .demo
+                            ? l10n.text("Click to start Demo Server", "点击大开关启动内置 Demo Server")
+                            : l10n.text("Click to route to Custom Server", "点击大开关切入自定义 Agent Server")))
                         .font(.caption2)
                         .foregroundStyle(.tertiary)
                         .lineLimit(1)
@@ -1537,111 +1844,195 @@ struct BridgePopoverView: View {
         }
     }
 
-    // MARK: - Custom Agent Server URL & Presets Card
+    // MARK: - Unified Mutually-Exclusive Agent Server Card (Demo Server | Custom Server)
 
-    private func customEndpointCard(st: BridgeStatusResponse) -> some View {
-        let isCustomOn = (st.mode == "custom")
+    private func agentServerCard(st: BridgeStatusResponse) -> some View {
+        let effectiveSource: AgentServerSource = st.managed_local_agent_available
+            ? vm.activeServerSource
+            : .custom
+
         return MenuControlCard {
-            VStack(alignment: .leading, spacing: 8) {
-                HStack {
-                    Text(l10n.text("Custom Agent Server", "自定义 Agent Server"))
+            VStack(alignment: .leading, spacing: 9) {
+                HStack(spacing: 6) {
+                    Text(l10n.text("Agent Server", "Agent 服务"))
                         .font(.caption.weight(.semibold))
                         .foregroundStyle(.secondary)
-                    Spacer()
-                    if isCustomOn {
-                        HStack(spacing: 4) {
-                            Circle()
-                                .fill(st.upstream_healthy ? Color.green : Color.orange)
-                                .frame(width: 6, height: 6)
-                            Text(st.upstream_healthy
-                                 ? l10n.text("Server reachable", "服务可达")
-                                 : l10n.text("Waiting", "等待启动"))
-                                .font(.caption2.monospacedDigit())
-                                .foregroundStyle(st.upstream_healthy ? .green : .orange)
-                        }
-                    } else {
-                        Text(l10n.text("Standby", "待开启"))
-                            .font(.caption2)
-                            .foregroundStyle(.secondary)
-                    }
+                        .layoutPriority(1)
+
+                    Spacer(minLength: 6)
+
+                    agentServerHeaderStatus(st: st, activeSource: effectiveSource)
                 }
 
-                HStack(spacing: 6) {
-                    TextField(l10n.text("http://127.0.0.1:8765 or https://agent.example.com", "http://127.0.0.1:8765 或 https://agent.example.com"), text: $vm.urlInput)
-                        .textFieldStyle(.roundedBorder)
-                        .font(.caption.monospaced())
-                        .onSubmit {
-                            Task { await vm.switchMode(to: "custom", customURL: vm.urlInput, presetName: vm.presetNameInput) }
-                        }
-
-                    Button(l10n.text("Apply", "应用")) {
-                        Task { await vm.switchMode(to: "custom", customURL: vm.urlInput, presetName: vm.presetNameInput) }
+                if st.managed_local_agent_available {
+                    Picker("", selection: $vm.activeServerSource) {
+                        Text(l10n.text("Demo Server", "内置 Demo"))
+                            .frame(maxWidth: .infinity)
+                            .tag(AgentServerSource.demo)
+                        Text(l10n.text("Custom Server", "自定义地址"))
+                            .frame(maxWidth: .infinity)
+                            .tag(AgentServerSource.custom)
                     }
-                    .buttonStyle(.borderedProminent)
-                    .controlSize(.small)
-                    .disabled(vm.isSwitching)
+                    .labelsHidden()
+                    .pickerStyle(.segmented)
+                    .frame(maxWidth: .infinity)
                 }
 
-                if !st.presets.isEmpty {
-                    Divider()
-
-                    VStack(alignment: .leading, spacing: 4) {
-                        ForEach(st.presets) { preset in
-                            let isCurrent = (st.upstream_url == preset.url)
-                            HStack(spacing: 8) {
-                                Button {
-                                    vm.urlInput = preset.url
-                                    Task { await vm.switchMode(to: "custom", customURL: preset.url) }
-                                } label: {
-                                    HStack(spacing: 8) {
-                                        Image(systemName: isCurrent && isCustomOn ? "checkmark.circle.fill" : "circle")
-                                            .symbolRenderingMode(.hierarchical)
-                                            .foregroundStyle(isCurrent && isCustomOn ? Color.accentColor : .secondary)
-                                            .font(.subheadline)
-
-                                        VStack(alignment: .leading, spacing: 1) {
-                                            Text(preset.name)
-                                                .font(.caption.weight(isCurrent ? .semibold : .regular))
-                                                .foregroundStyle(.primary)
-                                                .lineLimit(1)
-                                            Text(preset.url)
-                                                .font(.caption2.monospaced())
-                                                .foregroundStyle(.secondary)
-                                                .lineLimit(1)
-                                        }
-                                        Spacer()
-                                    }
-                                    .contentShape(Rectangle())
-                                }
-                                .buttonStyle(.plain)
-
-                                if st.presets.count > 1 && !isCurrent {
-                                    Button {
-                                        Task { await vm.removePreset(preset.url) }
-                                    } label: {
-                                        Image(systemName: "minus.circle")
-                                            .font(.caption)
-                                            .foregroundStyle(.tertiary)
-                                    }
-                                    .buttonStyle(.plain)
-                                    .help(l10n.text("Remove this preset", "移除此预设"))
-                                }
-                            }
-                            .padding(.vertical, 1)
-                        }
-                    }
+                if effectiveSource == .demo {
+                    DemoServerTabView(vm: vm, status: st)
+                } else {
+                    customServerTabBody(st: st)
                 }
             }
         }
-        .opacity(isCustomOn ? 1.0 : 0.72)
-        .animation(.easeInOut(duration: 0.18), value: isCustomOn)
     }
 
-    // MARK: - Managed Demo Server Card
+    @ViewBuilder
+    private func agentServerHeaderStatus(
+        st: BridgeStatusResponse,
+        activeSource: AgentServerSource
+    ) -> some View {
+        switch activeSource {
+        case .demo:
+            if st.managed_local_agent_running {
+                let activeProviderId = st.managed_local_agent_provider ?? "dashscope"
+                let runningModel = st.managed_local_agent_cua_model
+                    ?? vm.demoPreset(for: activeProviderId).default_cua_model
+                HStack(spacing: 4) {
+                    Circle()
+                        .fill(Color.green)
+                        .frame(width: 6, height: 6)
+                    Text(l10n.text("Running · \(runningModel)", "运行中 · \(runningModel)"))
+                        .font(.caption2.monospacedDigit().weight(.medium))
+                        .foregroundStyle(.green)
+                        .lineLimit(1)
+                        .truncationMode(.middle)
+                }
+            } else {
+                let editingPreset = vm.demoPreset(for: vm.selectedDemoProviderId)
+                let ready = !editingPreset.key_required || editingPreset.key_configured
+                if ready {
+                    Text(l10n.text("Ready", "已就绪"))
+                        .font(.caption2)
+                        .foregroundStyle(.secondary)
+                } else {
+                    Text(l10n.text("API key required", "需配置 API Key"))
+                        .font(.caption2.weight(.medium))
+                        .foregroundStyle(.orange)
+                }
+            }
 
-    private func demoServerCard(st: BridgeStatusResponse) -> some View {
-        MenuControlCard {
-            DemoServerSectionView(vm: vm, status: st)
+        case .custom:
+            let isCustomEndpointActive = (st.mode == "custom")
+                && (!st.managed_local_agent_available || !BridgeViewModel.isBuiltinDemoURL(st.upstream_url))
+            if isCustomEndpointActive {
+                HStack(spacing: 4) {
+                    Circle()
+                        .fill(st.upstream_healthy ? Color.green : Color.orange)
+                        .frame(width: 6, height: 6)
+                    Text(st.upstream_healthy
+                         ? l10n.text("Server reachable", "服务可达")
+                         : l10n.text("Unavailable", "服务不可达"))
+                        .font(.caption2.monospacedDigit().weight(.medium))
+                        .foregroundStyle(st.upstream_healthy ? .green : .orange)
+                        .lineLimit(1)
+                }
+            } else {
+                Text(l10n.text("Standby", "待开启"))
+                    .font(.caption2)
+                    .foregroundStyle(.secondary)
+            }
+        }
+    }
+
+    private func customServerTabBody(st: BridgeStatusResponse) -> some View {
+        let customPresets = vm.filteredCustomPresets(for: st)
+        let isCustomEndpointActive = (st.mode == "custom")
+            && (!st.managed_local_agent_available || !BridgeViewModel.isBuiltinDemoURL(st.upstream_url))
+        let trimmedInput = vm.urlInput.trimmingCharacters(in: .whitespacesAndNewlines)
+
+        return VStack(alignment: .leading, spacing: 8) {
+            HStack(spacing: 6) {
+                TextField(
+                    l10n.text("http://127.0.0.1:8865 or https://agent.example.com",
+                              "http://127.0.0.1:8865 或 https://agent.example.com"),
+                    text: $vm.urlInput
+                )
+                .textFieldStyle(.roundedBorder)
+                .font(.caption.monospaced())
+                .onSubmit {
+                    guard !trimmedInput.isEmpty, !vm.isSwitching, !vm.isUpdatingDemoAgent else { return }
+                    Task { await vm.applyCustomServer(url: vm.urlInput, presetName: vm.presetNameInput) }
+                }
+
+                Button(l10n.text("Apply", "应用")) {
+                    Task { await vm.applyCustomServer(url: vm.urlInput, presetName: vm.presetNameInput) }
+                }
+                .buttonStyle(.borderedProminent)
+                .controlSize(.small)
+                .disabled(vm.isSwitching || vm.isUpdatingDemoAgent || trimmedInput.isEmpty)
+            }
+
+            if customPresets.isEmpty {
+                Text(l10n.text(
+                    "Enter any http:// or https:// agent server URL",
+                    "输入任意 http:// 或 https:// Agent 服务地址"
+                ))
+                .font(.caption2)
+                .foregroundStyle(.tertiary)
+                .lineLimit(1)
+            } else {
+                Divider()
+
+                VStack(alignment: .leading, spacing: 4) {
+                    ForEach(customPresets) { preset in
+                        let isCurrent = isCustomEndpointActive
+                            && BridgeViewModel.normalizedURLString(st.upstream_url) == BridgeViewModel.normalizedURLString(preset.url)
+                        HStack(spacing: 8) {
+                            Button {
+                                vm.urlInput = preset.url
+                                Task { await vm.applyCustomServer(url: preset.url) }
+                            } label: {
+                                HStack(spacing: 8) {
+                                    Image(systemName: isCurrent ? "checkmark.circle.fill" : "circle")
+                                        .symbolRenderingMode(.hierarchical)
+                                        .foregroundStyle(isCurrent ? Color.accentColor : .secondary)
+                                        .font(.subheadline)
+
+                                    VStack(alignment: .leading, spacing: 1) {
+                                        Text(preset.name)
+                                            .font(.caption.weight(isCurrent ? .semibold : .regular))
+                                            .foregroundStyle(.primary)
+                                            .lineLimit(1)
+                                        Text(preset.url)
+                                            .font(.caption2.monospaced())
+                                            .foregroundStyle(.secondary)
+                                            .lineLimit(1)
+                                            .truncationMode(.middle)
+                                    }
+                                    Spacer()
+                                }
+                                .contentShape(Rectangle())
+                            }
+                            .buttonStyle(.plain)
+                            .disabled(vm.isSwitching || vm.isUpdatingDemoAgent)
+
+                            if st.presets.count > 1 && !isCurrent {
+                                Button {
+                                    Task { await vm.removePreset(preset.url) }
+                                } label: {
+                                    Image(systemName: "minus.circle")
+                                        .font(.caption)
+                                        .foregroundStyle(.tertiary)
+                                }
+                                .buttonStyle(.plain)
+                                .help(l10n.text("Remove this preset", "移除此预设"))
+                            }
+                        }
+                        .padding(.vertical, 1)
+                    }
+                }
+            }
         }
     }
 

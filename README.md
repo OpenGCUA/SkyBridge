@@ -48,7 +48,7 @@ SkyBridge gives you two things out of the box:
 
 1. Open the downloaded `.dmg`, drag **SkyBridge.app** into `/Applications`, and launch it.
 2. Complete the guided **First-Run Onboarding** checklist in the menu bar (`Skydive Ready` → one-time `System Auth` setup, scoped strictly to `Skydive.app`).
-3. *(Optional)* Want to try it immediately? Open **Demo Server**, choose any provider (**OpenAI**, **Google Gemini**, **Anthropic Claude**, **OpenRouter**, **DeepSeek**, **DashScope**, or **Local** Ollama / LM Studio / vLLM), paste your API key (no key required for Local), and click **Save & Start**.
+3. *(Optional)* Want to try it immediately? In the **Demo Server** tab, choose any provider (**OpenAI**, **Google Gemini**, **Anthropic Claude**, **OpenRouter**, **DeepSeek**, **DashScope**, **Local** Ollama / LM Studio / vLLM, or zero-key **Offline Demo (Fake)**), paste your API key if needed, and click **Save & Start**. Expand **Model & Endpoint** anytime to pick models from your provider or pair voice / STT across providers.
 4. Flip the main switch **ON** (Custom Agent) or **OFF** (Official OpenAI) anytime—no repeated password prompts.
 
 <details>
@@ -66,7 +66,7 @@ Or run the standalone multi-provider Demo Server on any local or remote machine:
 ```bash
 cargo build --release -p omni-deepseek-cascade
 
-# Supported providers: openai | gemini | anthropic | openrouter | deepseek | dashscope | local
+# Supported providers: openai | gemini | anthropic | openrouter | deepseek | dashscope | local | fake
 OPENAI_API_KEY="sk-..." ./target/release/omni-deepseek-cascade \
   --provider openai --host 127.0.0.1 --port 8765 --trace-dir ./logs/model_traces
 
@@ -91,17 +91,21 @@ Voice-to-GUI transit planning on Amap (`ditu.amap.com`) and structured summary s
 
 ## 🖼️ Menu Bar App & Trajectory Inspector
 
-One-click Custom ↔ Official switching, saved server presets, built-in multi-provider Demo Server controls, and visual step-by-step trajectory replay (`⌘H`):
+Guided first-run onboarding, a unified **Demo Server | Custom Server** card with one-click Official ↔ Custom switching, dynamic model picker, cross-provider voice/STT pairing, zero-key **Offline Demo (Fake)**, and step-by-step trajectory replay (`⌘H`):
 
 <table>
 <tr>
-<td align="center" width="50%">
-<b>Custom Agent Server (ON)</b><br><br>
-<img src="assets/screenshot-menubar-custom.png" alt="SkyBridge Menu Bar App — Custom Mode ON" width="340">
+<td align="center" width="33%">
+<b>First-Run Onboarding</b><br><br>
+<img src="assets/screenshot-menubar-onboarding.png" alt="SkyBridge Menu Bar App — First-Run Onboarding" width="270">
 </td>
-<td align="center" width="50%">
-<b>Official Direct Passthrough (OFF)</b><br><br>
-<img src="assets/screenshot-menubar-official.png" alt="SkyBridge Menu Bar App — Official Mode OFF" width="340">
+<td align="center" width="33%">
+<b>Built-in Demo Server (ON)</b><br><br>
+<img src="assets/screenshot-menubar-custom.png" alt="SkyBridge Menu Bar App — Built-in Demo Server ON" width="270">
+</td>
+<td align="center" width="33%">
+<b>Custom Server &amp; Official Switch</b><br><br>
+<img src="assets/screenshot-menubar-official.png" alt="SkyBridge Menu Bar App — Custom Server and Official Switch" width="270">
 </td>
 </tr>
 </table>
@@ -133,7 +137,7 @@ Reference implementation: [`agents/omni-deepseek-cascade/src/`](agents/omni-deep
 | **Local Bridge** | [`crates/sky-bridge/`](crates/sky-bridge/) | Per-app Split-TLS (`:8443`) & `SOCKS5` (`:1086`), lease-based route watchdog, SQLite vault isolation, and `CoreAudio` playout. |
 | **Protocol Layer** | [`crates/sky-bridge-protocol/`](crates/sky-bridge-protocol/) | Native `HTTP + WebRTC` signaling, H.264/Opus media pipeline, and streaming `og` action compiler. |
 | **Server Kit** | [`crates/sky-bridge-server-kit/`](crates/sky-bridge-server-kit/) | `AgentSessionContext`, adaptive frame settle gating, turn preemption, and v2 MP4/M4A trace API. |
-| **Demo Server** | [`agents/omni-deepseek-cascade/`](agents/omni-deepseek-cascade/) | Built-in multi-provider reference server (OpenAI, Gemini, Claude, OpenRouter, DeepSeek, DashScope, and Local Ollama / LM Studio / vLLM). |
+| **Demo Server** | [`agents/omni-deepseek-cascade/`](agents/omni-deepseek-cascade/) | Built-in multi-provider reference server (OpenAI, Gemini, Claude, OpenRouter, DeepSeek, DashScope, Local Ollama / LM Studio / vLLM, and zero-key Offline Demo). |
 
 ## 🛡️ Safety & Cleanup
 

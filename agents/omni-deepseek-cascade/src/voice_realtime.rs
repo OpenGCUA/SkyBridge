@@ -923,11 +923,8 @@ mod tests {
         assert_eq!(oai["session"]["type"], "realtime");
         assert_eq!(oai["session"]["audio"]["output"]["voice"], "alloy");
 
-        let gem = build_gemini_live_setup_payload("gemini-2.5-flash-native-audio-preview", "Puck");
-        assert_eq!(
-            gem["setup"]["model"],
-            "models/gemini-2.5-flash-native-audio-preview"
-        );
+        let gem = build_gemini_live_setup_payload("gemini-live-1", "Puck");
+        assert_eq!(gem["setup"]["model"], "models/gemini-live-1");
         assert_eq!(
             gem["setup"]["generationConfig"]["responseModalities"][0],
             "AUDIO"

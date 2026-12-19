@@ -151,6 +151,48 @@ async fn bridge_switches_between_custom_agent_servers_and_official_mode_with_vau
         .unwrap();
     assert_eq!(status1["mode"], "custom");
     assert_eq!(status1["upstream_healthy"], true);
+    assert_eq!(status1["managed_local_agent_voice_provider"], "auto");
+    assert!(status1["managed_local_agent_stt_url"].is_null());
+    let providers = status1["managed_local_agent_providers"]
+        .as_array()
+        .expect("managed_local_agent_providers array");
+    assert_eq!(providers.len(), 8);
+    let fake_preset = providers
+        .iter()
+        .find(|p| p["id"] == "fake")
+        .expect("fake preset in single-source catalog");
+    assert_eq!(fake_preset["key_required"], false);
+    assert_eq!(fake_preset["realtime_voice_supported"], false);
+    assert_eq!(fake_preset["stt_supported"], false);
+    assert_eq!(fake_preset["curated_cua_models"], json!(["demo"]));
+
+    // Verify `GET /admin/v1/models` on the running daemon for curated & invalid providers
+    let fake_models: Value = http_client
+        .get(format!(
+            "http://{}/admin/v1/models?provider=fake",
+            daemon.admin_addr
+        ))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(fake_models["ok"], true);
+    assert_eq!(fake_models["provider"], "fake");
+    assert_eq!(fake_models["models"][0]["id"], "demo");
+    assert_eq!(fake_models["models"][0]["recommended"], true);
+
+    let invalid_models_resp = http_client
+        .get(format!(
+            "http://{}/admin/v1/models?provider=not-a-real-provider",
+            daemon.admin_addr
+        ))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(invalid_models_resp.status().as_u16(), 400);
+
     let vault_a = status1["active_vault_profile"].as_str().unwrap().to_owned();
     assert!(vault_a.starts_with("custom_"));
 

@@ -1,9 +1,9 @@
 import AppKit
 import SwiftUI
 
-// MARK: - Multi-Provider Demo Server Quick-Start Section
+// MARK: - Multi-Provider Demo Server Tab Body (Inside Unified Agent Server Card)
 
-struct DemoServerSectionView: View {
+struct DemoServerTabView: View {
     @ObservedObject var vm: BridgeViewModel
     let status: BridgeStatusResponse
     @ObservedObject private var l10n = AppLocalization.shared
@@ -26,132 +26,111 @@ struct DemoServerSectionView: View {
             ?? activePreset
     }
 
-    private var activeReadyToStart: Bool {
-        if let ready = status.managed_local_agent_ready_to_start {
-            return ready
-        }
-        return !activePreset.key_required || (status.managed_local_agent_key_configured ?? false)
-    }
-
     private var trimmedKeyDraft: String {
         vm.demoApiKeyDraft.trimmingCharacters(in: .whitespacesAndNewlines)
     }
 
     private var canStartEditingPreset: Bool {
-        !editingPreset.key_required || editingPreset.key_configured || !trimmedKeyDraft.isEmpty
+        editingPreset.isOfflineFake || !editingPreset.key_required || editingPreset.key_configured || !trimmedKeyDraft.isEmpty
+    }
+
+    private var normalizedVoiceLaneDraft: String {
+        DemoVoiceLane.normalized(vm.demoVoiceProviderDraft)
+    }
+
+    private var effectiveRealtimeVoicePreset: ManagedAgentProviderPreset? {
+        vm.effectiveRealtimeVoicePreset(for: editingPreset.id, voiceLane: normalizedVoiceLaneDraft)
     }
 
     private var hasAnyOverrideDraft: Bool {
-        !vm.demoCuaModelDraft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        let hasVoiceOverride = !editingPreset.isOfflineFake && (
+            normalizedVoiceLaneDraft != DemoVoiceLane.auto.rawValue
+                || !vm.demoSttUrlDraft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        )
+        return !vm.demoCuaModelDraft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
             || !vm.demoVoiceModelDraft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
             || !vm.demoBaseUrlDraft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            || hasVoiceOverride
+    }
+
+    private var hasUnsavedChanges: Bool {
+        if !editingPreset.isOfflineFake && !trimmedKeyDraft.isEmpty {
+            return true
+        }
+        if vm.selectedDemoProviderId != activeProviderId {
+            return true
+        }
+        let savedCua = status.managed_local_agent_cua_model ?? ""
+        let expectedCua = (savedCua == editingPreset.default_cua_model) ? "" : savedCua
+        if vm.demoCuaModelDraft.trimmingCharacters(in: .whitespacesAndNewlines) != expectedCua {
+            return true
+        }
+        if !editingPreset.isOfflineFake {
+            let savedVoiceProvider = DemoVoiceLane.normalized(status.managed_local_agent_voice_provider)
+            if normalizedVoiceLaneDraft != savedVoiceProvider {
+                return true
+            }
+            let savedStt = (status.managed_local_agent_stt_url ?? "")
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+            if vm.demoSttUrlDraft.trimmingCharacters(in: .whitespacesAndNewlines) != savedStt {
+                return true
+            }
+        }
+        if let voicePreset = effectiveRealtimeVoicePreset {
+            let savedVoice = status.managed_local_agent_voice_model ?? ""
+            let expectedVoice = (savedVoice == (voicePreset.default_voice_model ?? "")) ? "" : savedVoice
+            if vm.demoVoiceModelDraft.trimmingCharacters(in: .whitespacesAndNewlines) != expectedVoice {
+                return true
+            }
+        }
+        if editingPreset.custom_base_url_supported {
+            let savedBase = status.managed_local_agent_base_url ?? ""
+            let expectedBase = (savedBase == editingPreset.default_base_url) ? "" : savedBase
+            if vm.demoBaseUrlDraft.trimmingCharacters(in: .whitespacesAndNewlines) != expectedBase {
+                return true
+            }
+        }
+        return false
+    }
+
+    private var primaryActionTitle: String {
+        if status.managed_local_agent_running {
+            return l10n.text("Save & Restart", "保存并重启")
+        }
+        if hasUnsavedChanges {
+            return l10n.text("Save & Start", "保存并启动")
+        }
+        return l10n.text("Start", "启动")
+    }
+
+    private var quickPickModels: [DiscoveredModelInfo] {
+        if let discovered = vm.discoveredModelsByProvider[editingPreset.id], !discovered.isEmpty {
+            return discovered
+        }
+        return editingPreset.fallbackCuratedModels.map { slug in
+            DiscoveredModelInfo(
+                id: slug,
+                name: slug,
+                supports_vision: true,
+                context_length: nil,
+                recommended: slug == editingPreset.default_cua_model
+            )
+        }
+    }
+
+    private var activeCuaModelSlug: String {
+        let trimmed = vm.demoCuaModelDraft.trimmingCharacters(in: .whitespacesAndNewlines)
+        return trimmed.isEmpty ? editingPreset.default_cua_model : trimmed
+    }
+
+    private var isSttUrlOptionalForEditingPreset: Bool {
+        editingPreset.supportsStt
+            || editingPreset.id == "deepseek"
+            || editingPreset.id == "openai"
+            || editingPreset.id == "gemini"
     }
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 8) {
-            headerRow
-
-            if vm.showDemoKeyEditor {
-                configEditorPanel
-                    .padding(.top, 2)
-                    .transition(.opacity.combined(with: .move(edge: .top)))
-            }
-        }
-        .animation(.easeInOut(duration: 0.16), value: vm.showDemoKeyEditor)
-    }
-
-    // MARK: - Header Row
-
-    private var headerRow: some View {
-        HStack(spacing: 10) {
-            ControlIconWell(
-                symbol: "sparkles",
-                tint: status.managed_local_agent_running ? .indigo : .secondary
-            )
-
-            VStack(alignment: .leading, spacing: 1.5) {
-                HStack(spacing: 5) {
-                    Text(l10n.text("Demo Server", "内置 Demo Server"))
-                        .font(.subheadline)
-                        .lineLimit(1)
-
-                    Text(shortProviderLabel(for: activePreset.id))
-                        .font(.system(size: 9, weight: .semibold))
-                        .foregroundStyle(.indigo)
-                        .padding(.horizontal, 5)
-                        .padding(.vertical, 1)
-                        .background(Color.indigo.opacity(0.12), in: Capsule())
-
-                    if !(status.managed_local_agent_voice_supported ?? activePreset.voice_supported) {
-                        Text(l10n.text("Typed", "文本"))
-                            .font(.system(size: 8.5, weight: .medium))
-                            .foregroundStyle(.secondary)
-                            .padding(.horizontal, 4.5)
-                            .padding(.vertical, 1)
-                            .background(Color.secondary.opacity(0.12), in: Capsule())
-                    }
-                }
-
-                Text(statusSubtitle)
-                    .font(status.managed_local_agent_running ? .caption2.monospaced() : .caption2)
-                    .foregroundStyle(statusSubtitleColor)
-                    .lineLimit(1)
-                    .truncationMode(.middle)
-            }
-
-            Spacer(minLength: 4)
-
-            Button {
-                vm.toggleDemoConfigEditor()
-            } label: {
-                Image(systemName: vm.showDemoKeyEditor ? "slider.horizontal.3" : (activeReadyToStart ? "slider.horizontal.3" : "key"))
-                    .font(.caption)
-                    .foregroundStyle(vm.showDemoKeyEditor ? .indigo : (activeReadyToStart ? .secondary : .orange))
-            }
-            .buttonStyle(.plain)
-            .help(l10n.text("Provider & API key settings", "配置模型提供商与 API Key"))
-
-            Toggle("", isOn: Binding(
-                get: { status.managed_local_agent_running },
-                set: { val in Task { await vm.toggleManagedLocalAgent(start: val) } }
-            ))
-            .labelsHidden()
-            .toggleStyle(.switch)
-            .controlSize(.small)
-            .disabled(vm.isUpdatingDemoAgent)
-        }
-    }
-
-    private var statusSubtitle: String {
-        if status.managed_local_agent_running {
-            let model = status.managed_local_agent_cua_model ?? activePreset.default_cua_model
-            return l10n.text(
-                "Running · \(model) · :8765",
-                "运行中 · \(model) · :8765"
-            )
-        }
-        if activeReadyToStart {
-            if !activePreset.key_required {
-                return l10n.text("Local endpoint ready", "本地接口就绪")
-            }
-            if let hint = status.managed_local_agent_key_hint, !hint.isEmpty {
-                return l10n.text("Key ready (\(hint))", "已配置 Key (\(hint))")
-            }
-            return l10n.text("Ready to start", "配置已就绪")
-        }
-        return l10n.text("API key required", "需配置 API Key")
-    }
-
-    private var statusSubtitleColor: Color {
-        if status.managed_local_agent_running || activeReadyToStart {
-            return .secondary
-        }
-        return .orange
-    }
-
-    // MARK: - Compact Multi-Provider Config Editor
-
-    private var configEditorPanel: some View {
         VStack(alignment: .leading, spacing: 8) {
             // Provider Picker + Capability Pill on one clean row
             HStack(spacing: 8) {
@@ -169,47 +148,53 @@ struct DemoServerSectionView: View {
                 .controlSize(.small)
                 .frame(maxWidth: .infinity, alignment: .leading)
 
-                capabilityPill(voiceSupported: editingPreset.voice_supported)
+                capabilityPill(effectiveCapabilityBadge)
                     .fixedSize()
             }
 
-            // API Key Input
-            VStack(alignment: .leading, spacing: 4) {
-                HStack(spacing: 5) {
-                    Text(editingPreset.key_required
-                         ? l10n.text("API Key", "API Key")
-                         : l10n.text("API Key (Optional)", "API Key（可选）"))
-                        .font(.caption2.weight(.medium))
-                        .foregroundStyle(.secondary)
+            // API Key Input (hidden for keyless Offline Demo / Fake)
+            if !editingPreset.isOfflineFake {
+                VStack(alignment: .leading, spacing: 4) {
+                    HStack(spacing: 5) {
+                        Text(editingPreset.key_required
+                             ? l10n.text("API Key", "API Key")
+                             : l10n.text("API Key (Optional)", "API Key（可选）"))
+                            .font(.caption2.weight(.medium))
+                            .foregroundStyle(.secondary)
 
-                    if editingPreset.key_configured {
-                        Text(l10n.text("✓ Saved", "✓ 已保存"))
-                            .font(.system(size: 10, weight: .semibold))
-                            .foregroundStyle(.green)
-                    }
-
-                    Spacer(minLength: 4)
-
-                    if let helpURLString = editingPreset.key_help_url,
-                       let helpURL = URL(string: helpURLString) {
-                        Button {
-                            NSWorkspace.shared.open(helpURL)
-                        } label: {
-                            HStack(spacing: 2) {
-                                Text(l10n.text("Get Key", "获取 Key"))
-                                Image(systemName: "arrow.up.right")
-                                    .font(.system(size: 8.5, weight: .semibold))
-                            }
-                            .font(.system(size: 10, weight: .medium))
-                            .foregroundStyle(Color.accentColor)
+                        if editingPreset.key_configured {
+                            Text(l10n.text("✓ Saved", "✓ 已保存"))
+                                .font(.system(size: 10, weight: .semibold))
+                                .foregroundStyle(.green)
                         }
-                        .buttonStyle(.plain)
-                    }
-                }
 
-                SecureField(apiKeyPlaceholder(for: editingPreset), text: $vm.demoApiKeyDraft)
-                    .textFieldStyle(.roundedBorder)
-                    .font(.caption.monospaced())
+                        Spacer(minLength: 4)
+
+                        if let helpURLString = editingPreset.key_help_url,
+                           let helpURL = URL(string: helpURLString) {
+                            Button {
+                                NSWorkspace.shared.open(helpURL)
+                            } label: {
+                                HStack(spacing: 2) {
+                                    Text(l10n.text("Get Key", "获取 Key"))
+                                    Image(systemName: "arrow.up.right")
+                                        .font(.system(size: 8.5, weight: .semibold))
+                                }
+                                .font(.system(size: 10, weight: .medium))
+                                .foregroundStyle(Color.accentColor)
+                            }
+                            .buttonStyle(.plain)
+                        }
+                    }
+
+                    SecureField(apiKeyPlaceholder(for: editingPreset), text: $vm.demoApiKeyDraft)
+                        .textFieldStyle(.roundedBorder)
+                        .font(.caption.monospaced())
+                        .onSubmit {
+                            guard canStartEditingPreset, !vm.isUpdatingDemoAgent else { return }
+                            Task { await vm.saveDemoConfig(andStart: true) }
+                        }
+                }
             }
 
             // Collapsible Advanced Model & Endpoint Overrides
@@ -219,17 +204,55 @@ struct DemoServerSectionView: View {
                         Text(l10n.text("Model", "模型"))
                             .font(.system(size: 10, weight: .medium))
                             .foregroundStyle(.secondary)
-                        TextField(editingPreset.default_cua_model, text: $vm.demoCuaModelDraft)
-                            .textFieldStyle(.roundedBorder)
-                            .font(.caption.monospaced())
+                        HStack(spacing: 4) {
+                            TextField(editingPreset.default_cua_model, text: $vm.demoCuaModelDraft)
+                                .textFieldStyle(.roundedBorder)
+                                .font(.caption.monospaced())
+
+                            if !quickPickModels.isEmpty || !editingPreset.isOfflineFake {
+                                modelQuickPickMenu
+                            }
+                        }
                     }
 
-                    if editingPreset.voice_supported {
+                    if !editingPreset.isOfflineFake {
+                        HStack(spacing: 6) {
+                            Text(l10n.text("Voice", "语音通道"))
+                                .font(.system(size: 10, weight: .medium))
+                                .foregroundStyle(.secondary)
+                            Spacer(minLength: 4)
+                            Picker("", selection: $vm.demoVoiceProviderDraft) {
+                                ForEach(DemoVoiceLane.allCases) { lane in
+                                    Text(voiceLaneTitle(for: lane))
+                                        .tag(lane.rawValue)
+                                }
+                            }
+                            .labelsHidden()
+                            .pickerStyle(.menu)
+                            .controlSize(.mini)
+                            .fixedSize()
+                        }
+
+                        if normalizedVoiceLaneDraft == DemoVoiceLane.stt.rawValue {
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text(isSttUrlOptionalForEditingPreset
+                                     ? l10n.text("STT URL (Optional)", "STT 地址（可选）")
+                                     : l10n.text("STT URL", "STT 地址"))
+                                    .font(.system(size: 10, weight: .medium))
+                                    .foregroundStyle(.secondary)
+                                TextField("http://127.0.0.1:8178/v1/audio/transcriptions", text: $vm.demoSttUrlDraft)
+                                    .textFieldStyle(.roundedBorder)
+                                    .font(.caption.monospaced())
+                            }
+                        }
+                    }
+
+                    if let voicePreset = effectiveRealtimeVoicePreset {
                         VStack(alignment: .leading, spacing: 2) {
                             Text(l10n.text("Voice Model", "语音模型"))
                                 .font(.system(size: 10, weight: .medium))
                                 .foregroundStyle(.secondary)
-                            TextField(editingPreset.default_voice_model ?? "", text: $vm.demoVoiceModelDraft)
+                            TextField(voicePreset.default_voice_model ?? "", text: $vm.demoVoiceModelDraft)
                                 .textFieldStyle(.roundedBorder)
                                 .font(.caption.monospaced())
                         }
@@ -243,6 +266,9 @@ struct DemoServerSectionView: View {
                             TextField(editingPreset.default_base_url, text: $vm.demoBaseUrlDraft)
                                 .textFieldStyle(.roundedBorder)
                                 .font(.caption.monospaced())
+                                .onSubmit {
+                                    vm.fetchDiscoveredModels(for: editingPreset.id, force: true)
+                                }
                         }
                     }
 
@@ -253,6 +279,8 @@ struct DemoServerSectionView: View {
                                 vm.demoCuaModelDraft = ""
                                 vm.demoVoiceModelDraft = ""
                                 vm.demoBaseUrlDraft = ""
+                                vm.demoVoiceProviderDraft = DemoVoiceLane.auto.rawValue
+                                vm.demoSttUrlDraft = ""
                             }
                             .buttonStyle(.borderless)
                             .controlSize(.mini)
@@ -277,20 +305,35 @@ struct DemoServerSectionView: View {
                 }
             }
 
-            // Action Row
+            // Action Row: Primary CTA + Stop (when running) + subtle Clear (when key saved)
             HStack(spacing: 8) {
-                Button(status.managed_local_agent_running
-                       ? l10n.text("Save & Restart", "保存并重启")
-                       : l10n.text("Save & Start", "保存并启动")) {
+                Button {
                     Task { await vm.saveDemoConfig(andStart: true) }
+                } label: {
+                    HStack(spacing: 5) {
+                        if vm.isUpdatingDemoAgent {
+                            ProgressView()
+                                .controlSize(.mini)
+                        }
+                        Text(primaryActionTitle)
+                    }
                 }
                 .buttonStyle(.borderedProminent)
                 .controlSize(.small)
                 .disabled(vm.isUpdatingDemoAgent || !canStartEditingPreset)
 
+                if status.managed_local_agent_running {
+                    Button(l10n.text("Stop", "停止")) {
+                        Task { await vm.toggleManagedLocalAgent(start: false) }
+                    }
+                    .buttonStyle(.bordered)
+                    .controlSize(.small)
+                    .disabled(vm.isUpdatingDemoAgent)
+                }
+
                 Spacer()
 
-                if editingPreset.key_configured {
+                if !editingPreset.isOfflineFake && editingPreset.key_configured {
                     Button(l10n.text("Clear", "清除"), role: .destructive) {
                         Task { await vm.clearDemoApiKey(provider: editingPreset.id) }
                     }
@@ -302,40 +345,166 @@ struct DemoServerSectionView: View {
                 }
             }
         }
-        .padding(8)
-        .background(
-            Color(nsColor: .textBackgroundColor).opacity(0.45),
-            in: RoundedRectangle(cornerRadius: 8, style: .continuous)
-        )
+        .onAppear {
+            if vm.showDemoAdvancedOptions {
+                vm.fetchDiscoveredModelsIfNeeded(for: vm.selectedDemoProviderId)
+            }
+        }
+        .onChange(of: vm.showDemoAdvancedOptions) { _, isExpanded in
+            if isExpanded {
+                vm.fetchDiscoveredModelsIfNeeded(for: vm.selectedDemoProviderId)
+            }
+        }
+        .onChange(of: vm.selectedDemoProviderId) { _, newProviderId in
+            if vm.showDemoAdvancedOptions {
+                vm.fetchDiscoveredModelsIfNeeded(for: newProviderId)
+            }
+        }
     }
 
-    // MARK: - Presentation Helpers
+    // MARK: - Subviews & Presentation Helpers
 
-    private func capabilityPill(voiceSupported: Bool) -> some View {
+    private var modelQuickPickMenu: some View {
+        Menu {
+            ForEach(quickPickModels) { model in
+                Button {
+                    vm.demoCuaModelDraft = (model.id == editingPreset.default_cua_model) ? "" : model.id
+                } label: {
+                    let title = modelMenuLabel(for: model)
+                    if model.id == activeCuaModelSlug {
+                        Label(title, systemImage: "checkmark")
+                    } else {
+                        Text(title)
+                    }
+                }
+            }
+
+            if !editingPreset.isOfflineFake {
+                Divider()
+                Button {
+                    vm.fetchDiscoveredModels(for: editingPreset.id, force: true)
+                } label: {
+                    Label(l10n.text("Refresh Models", "刷新模型列表"), systemImage: "arrow.clockwise")
+                }
+            }
+        } label: {
+            Group {
+                if vm.isLoadingDiscoveredModels {
+                    ProgressView()
+                        .controlSize(.mini)
+                } else {
+                    Image(systemName: "chevron.down.circle")
+                        .font(.system(size: 13, weight: .medium))
+                        .foregroundStyle(.secondary)
+                }
+            }
+            .frame(width: 18, height: 18)
+            .contentShape(Rectangle())
+        }
+        .menuStyle(.borderlessButton)
+        .menuIndicator(.hidden)
+        .fixedSize()
+        .help(l10n.text("Pick a vision model", "快速选择视觉模型"))
+    }
+
+    private func modelMenuLabel(for model: DiscoveredModelInfo) -> String {
+        if model.id == editingPreset.default_cua_model {
+            return "\(model.id)\(l10n.text(" (Default)", "（默认）"))"
+        }
+        if model.recommended {
+            return "\(model.id) ★"
+        }
+        return model.id
+    }
+
+    private enum DemoCapabilityBadge {
+        case voiceVision
+        case sttVision
+        case offline
+        case typed
+
+        var icon: String {
+            switch self {
+            case .voiceVision: return "waveform"
+            case .sttVision: return "mic"
+            case .offline: return "wifi.slash"
+            case .typed: return "keyboard"
+            }
+        }
+
+        var color: Color {
+            switch self {
+            case .voiceVision: return .teal
+            case .sttVision: return .indigo
+            case .offline: return .secondary
+            case .typed: return .secondary
+            }
+        }
+
+        func title(_ l10n: AppLocalization) -> String {
+            switch self {
+            case .voiceVision: return l10n.text("Voice + Vision", "语音 + 视觉")
+            case .sttVision: return l10n.text("STT + Vision", "STT + 视觉")
+            case .offline: return l10n.text("Offline", "离线")
+            case .typed: return l10n.text("Typed", "文本")
+            }
+        }
+    }
+
+    private var effectiveCapabilityBadge: DemoCapabilityBadge {
+        if editingPreset.isOfflineFake {
+            return .offline
+        }
+        switch normalizedVoiceLaneDraft {
+        case DemoVoiceLane.openai.rawValue,
+             DemoVoiceLane.gemini.rawValue,
+             DemoVoiceLane.dashscope.rawValue:
+            return .voiceVision
+        case DemoVoiceLane.stt.rawValue:
+            return .sttVision
+        case DemoVoiceLane.none.rawValue:
+            return .typed
+        default:
+            if editingPreset.supportsRealtimeVoice {
+                return .voiceVision
+            }
+            if editingPreset.supportsStt {
+                return .sttVision
+            }
+            return .typed
+        }
+    }
+
+    private func capabilityPill(_ badge: DemoCapabilityBadge) -> some View {
         HStack(spacing: 3) {
-            Image(systemName: voiceSupported ? "waveform" : "keyboard")
+            Image(systemName: badge.icon)
                 .font(.system(size: 8.5, weight: .semibold))
-            Text(voiceSupported
-                 ? l10n.text("Voice + Vision", "语音 + 视觉")
-                 : l10n.text("Typed", "文本"))
+            Text(badge.title(l10n))
                 .font(.system(size: 9.5, weight: .semibold))
         }
-        .foregroundStyle(voiceSupported ? .teal : .secondary)
+        .foregroundStyle(badge.color)
         .padding(.horizontal, 6)
         .padding(.vertical, 2.5)
-        .background((voiceSupported ? Color.teal : Color.secondary).opacity(0.13), in: Capsule())
+        .background(badge.color.opacity(0.13), in: Capsule())
     }
 
-    private func shortProviderLabel(for id: String) -> String {
-        switch id {
-        case "dashscope": return "DashScope"
-        case "openai": return "OpenAI"
-        case "gemini": return "Gemini"
-        case "openrouter": return "OpenRouter"
-        case "anthropic": return "Anthropic"
-        case "deepseek": return "DeepSeek"
-        case "local": return l10n.text("Local", "本地")
-        default: return id.capitalized
+    private func voiceLaneTitle(for lane: DemoVoiceLane) -> String {
+        switch lane {
+        case .auto:
+            return l10n.text("Auto", "自动")
+        case .openai:
+            let configured = providers.first(where: { $0.id == "openai" })?.key_configured == true
+            return configured ? "OpenAI ✓" : "OpenAI"
+        case .gemini:
+            let configured = providers.first(where: { $0.id == "gemini" })?.key_configured == true
+            return configured ? "Gemini ✓" : "Gemini"
+        case .dashscope:
+            let configured = providers.first(where: { $0.id == "dashscope" })?.key_configured == true
+            return configured ? "DashScope ✓" : "DashScope"
+        case .stt:
+            return "STT"
+        case .none:
+            return l10n.text("Off", "关闭")
         }
     }
 
@@ -349,6 +518,7 @@ struct DemoServerSectionView: View {
         case "anthropic": baseName = "Anthropic"
         case "deepseek": baseName = "DeepSeek"
         case "local": baseName = l10n.text("Local (Ollama / vLLM)", "本地 (Ollama / vLLM)")
+        case "fake": baseName = l10n.text("Offline Demo (Fake)", "离线演示 (Fake)")
         default: baseName = preset.name
         }
         if preset.key_required && preset.key_configured {
